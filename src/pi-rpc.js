@@ -32,6 +32,9 @@ export class PiRpcClient extends EventEmitter {
     this.buffer = '';
     this.stderr = '';
     this.prelude = [];
+    // `error` is a special EventEmitter event; a missing child must reject
+    // requests, not crash the adapter with an unhandled error.
+    this.on('error', () => {});
     this.exitPromise = Promise.resolve();
   }
 
