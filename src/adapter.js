@@ -26,6 +26,12 @@ export function createPiAgent({bin, spawn, env = process.env, requestTimeoutMs =
   const sessions = new Map();
   const createSession = sessionFactory || (options => new PiSession(options));
 
+  function announceCommands(session) {
+    // ACP clients only learn the session id from the session/new response. Send
+    // the command list after that response has a chance to flush.
+    setTimeout(() => { void session.emitCommands().catch(() => {}); }, 0).unref?.();
+  }
+
   async function openSession(params, client, requestedId) {
     assertSessionRequest(params);
     const session = createSession({client, cwd: params.cwd, sessionId: requestedId || null, bin, spawn, env, requestTimeoutMs});
@@ -57,6 +63,7 @@ export function createPiAgent({bin, spawn, env = process.env, requestTimeoutMs =
     .onRequest(methods.agent.session.new, async ({params, client}) => {
       try {
         const session = await openSession(params, client);
+        announceCommands(session);
         return {sessionId: session.id, configOptions: session.configOptions(),
           _meta: {pi: {sessionId: session.id, sessionFile: session.state?.sessionFile || null}}};
       } catch (error) { throw requestError(error); }
@@ -66,6 +73,7 @@ export function createPiAgent({bin, spawn, env = process.env, requestTimeoutMs =
         assertSessionRequest(params);
         if (typeof params.sessionId !== 'string' || !params.sessionId) throw new RequestError(-32602, 'sessionId is required');
         const session = await openSession({...params, sessionId: undefined}, client, params.sessionId);
+        announceCommands(session);
         return {configOptions: session.configOptions(),
           _meta: {pi: {sessionId: session.id, sessionFile: session.state?.sessionFile || null}}};
       } catch (error) { throw requestError(error); }
@@ -75,6 +83,7 @@ export function createPiAgent({bin, spawn, env = process.env, requestTimeoutMs =
         assertSessionRequest(params);
         if (typeof params.sessionId !== 'string' || !params.sessionId) throw new RequestError(-32602, 'sessionId is required');
         const session = await openSession({...params, sessionId: undefined}, client, params.sessionId);
+        announceCommands(session);
         return {configOptions: session.configOptions(),
           _meta: {pi: {sessionId: session.id, sessionFile: session.state?.sessionFile || null}}};
       } catch (error) { throw requestError(error); }

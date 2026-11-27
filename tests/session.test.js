@@ -50,6 +50,7 @@ test('starts Pi, emits available commands/config and maps text, thinking, tool a
   await f.session.start();
   assert.equal(f.session.id, 'pi-s1');
   assert.equal(f.session.configOptions().find(option => option.id === 'model').currentValue, 'local/m1');
+  await f.session.emitCommands();
   assert.deepEqual(f.updates[0].params.update.availableCommands, [{name: 'skill:test', description: 'test skill'}]);
   const prompt = f.session.prompt([{type: 'text', text: 'hello'}]);
   await tick();

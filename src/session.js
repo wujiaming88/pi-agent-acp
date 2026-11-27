@@ -66,8 +66,12 @@ export class PiSession {
     if (!this.id) throw new PiRpcError('Pi did not return a session id', {code: 'pi_protocol_error'});
     try { this.models = await this.rpc.getAvailableModels(); } catch { this.models = this.state?.model ? [this.state.model] : []; }
     try { this.commands = await this.rpc.getCommands(); } catch { this.commands = []; }
-    await this.#notify({sessionUpdate: 'available_commands_update', availableCommands: availableCommands(this.commands)});
     return this;
+  }
+
+  async emitCommands() {
+    if (this.closed) return;
+    await this.#notify({sessionUpdate: 'available_commands_update', availableCommands: availableCommands(this.commands)});
   }
 
   #notify(update) {

@@ -10,6 +10,7 @@ class FakeSession {
   async prompt(blocks) { this.promptBlocks = blocks; return {stopReason: 'end_turn'}; }
   async steer(blocks) { this.steerBlocks = blocks; return {outcome: 'injected'}; }
   async setConfig(id, value) { this.config = {id, value}; return this.configOptions(); }
+  async emitCommands() { this.commandsEmitted = true; }
   async cancel() { this.cancelled = true; }
   async close() { this.closed++; }
 }
@@ -53,6 +54,8 @@ test('creates, prompts, steers, configures and closes one Pi session', async t =
   await f.run(async ctx => {
     const result = await ctx.request(methods.agent.session.new, {cwd: '/tmp', mcpServers: []});
     assert.equal(result.sessionId, 'pi-session');
+    await new Promise(resolve => setTimeout(resolve, 10));
+    assert.equal(f.app.sessions.get('pi-session').commandsEmitted, true);
     assert.equal(f.created[0].sessionId, null);
     const session = f.app.sessions.get('pi-session');
     const prompt = await ctx.request(methods.agent.session.prompt, {sessionId: 'pi-session', prompt: [{type: 'text', text: 'hi'}]});
