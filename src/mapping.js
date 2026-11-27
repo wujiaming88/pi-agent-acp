@@ -106,3 +106,30 @@ export function availableCommands(commands) {
   return (Array.isArray(commands) ? commands : []).filter(command => command && typeof command.name === 'string' && command.name)
     .map(command => ({name: command.name, description: typeof command.description === 'string' ? command.description : ''}));
 }
+
+function tokenField(stats, name) {
+  const value = stats?.tokens?.[name];
+  return Number.isSafeInteger(value) && value >= 0 ? value : null;
+}
+
+/** Difference between two Pi session stats snapshots, shaped for ACP _meta.quota. */
+export function turnTokenCount(before, after) {
+  if (!after) return null;
+  const names = ['input', 'output', 'cacheRead', 'cacheWrite', 'total'];
+  const values = {};
+  for (const name of names) {
+    const end = tokenField(after, name), start = tokenField(before, name) ?? 0;
+    if (end === null) continue;
+    values[name] = Math.max(0, end - start);
+  }
+  if (!Object.keys(values).length) return null;
+  if (values.total === 0) return null;
+  if (values.total == null) values.total = (values.input || 0) + (values.output || 0) + (values.cacheRead || 0) + (values.cacheWrite || 0);
+  return {
+    input_tokens: values.input ?? 0,
+    output_tokens: values.output ?? 0,
+    cached_read_input_tokens: values.cacheRead ?? 0,
+    cache_creation_input_tokens: values.cacheWrite ?? 0,
+    total_tokens: values.total ?? 0,
+  };
+}

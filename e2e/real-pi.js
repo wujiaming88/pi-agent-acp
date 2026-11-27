@@ -52,7 +52,9 @@ try {
   const first = await timeout(ctx.request(methods.agent.session.prompt, {sessionId, prompt: [{type: 'text', text: 'Reply with exactly PI_E2E_OK and no other text.'}]}), 180000, 'text prompt');
   assert(first.stopReason === 'end_turn', `text stopReason ${first.stopReason}`);
   assert(textOf().includes('PI_E2E_OK'), `text response: ${textOf()}`);
-  console.log('TEXT_OK', textOf().slice(0, 200));
+  const tokens = first._meta?.quota?.token_count?.total_tokens;
+  assert(Number.isSafeInteger(tokens) && tokens > 0, `missing turn tokens: ${JSON.stringify(first._meta)}`);
+  console.log('TEXT_OK', textOf().slice(0, 200), 'TOKENS', tokens);
 
   resetUpdates();
   const second = await timeout(ctx.request(methods.agent.session.prompt, {sessionId, prompt: [{type: 'text', text: 'Use the bash tool to run exactly `printf PI_TOOL_OK`, then reply with exactly PI_TOOL_OK.'}]}), 180000, 'tool prompt');

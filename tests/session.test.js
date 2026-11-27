@@ -13,7 +13,7 @@ class FakeRpc extends EventEmitter {
     this.commands = [{name: 'skill:test', description: 'test skill'}, null, {name: ''}];
     this.promptResult = promptResult;
     this.prompts = []; this.steers = []; this.aborts = 0; this.sent = []; this.closed = 0;
-    this.stats = {contextUsage: {tokens: 12, contextWindow: 100}};
+    this.stats = {tokens: {input: 1, output: 1, cacheRead: 2, cacheWrite: 0, total: 4}, contextUsage: {tokens: 12, contextWindow: 100}};
   }
   async start() { return this; }
   async getState() { return this.state; }
@@ -60,8 +60,11 @@ test('starts Pi, emits available commands/config and maps text, thinking, tool a
   f.rpc.emit('event', {type: 'tool_execution_start', toolCallId: 't1', toolName: 'bash', args: {command: 'pwd'}});
   f.rpc.emit('event', {type: 'tool_execution_update', toolCallId: 't1', toolName: 'bash', partialResult: {content: [{type: 'text', text: 'part'}]}});
   f.rpc.emit('event', {type: 'tool_execution_end', toolCallId: 't1', toolName: 'bash', result: {content: [{type: 'text', text: 'done'}]}, isError: false});
+  f.rpc.stats = {tokens: {input: 4, output: 3, cacheRead: 2, cacheWrite: 0, total: 9}, contextUsage: {tokens: 12, contextWindow: 100}};
   f.rpc.emit('event', {type: 'agent_settled', aborted: false});
-  assert.deepEqual(await prompt, {stopReason: 'end_turn'});
+  const settled = await prompt;
+  assert.equal(settled.stopReason, 'end_turn');
+  assert.deepEqual(settled._meta.quota.token_count, {input_tokens: 3, output_tokens: 2, cached_read_input_tokens: 0, cache_creation_input_tokens: 0, total_tokens: 5});
   const values = f.updates.map(item => item.params.update);
   assert.ok(values.some(update => update.sessionUpdate === 'agent_message_chunk' && update.content.text === 'hi'));
   assert.ok(values.some(update => update.sessionUpdate === 'agent_thought_chunk' && update.content.text === 'think'));

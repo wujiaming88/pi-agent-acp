@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {messageIdOf, promptPayload, toolKind, toolTitle, toolContent, toolLocations, toolCall, toolUpdate, usageUpdate, availableCommands} from '../src/mapping.js';
+import {messageIdOf, promptPayload, toolKind, toolTitle, toolContent, toolLocations, toolCall, toolUpdate, usageUpdate, turnTokenCount, availableCommands} from '../src/mapping.js';
 
 test('prompt payload preserves text/images/resource links and rejects unsupported blocks', () => {
   assert.deepEqual(promptPayload([
@@ -43,4 +43,14 @@ test('tool start/update and usage/command projections preserve facts', () => {
   assert.equal(usageUpdate({}), null); assert.equal(usageUpdate({contextUsage: {tokens: 1, contextWindow: 0}}), null);
   assert.deepEqual(availableCommands([{name: 'a', description: 'b'}, null, {name: ''}]), [{name: 'a', description: 'b'}]);
   assert.equal(messageIdOf({id: 'x'}, 'f'), 'x'); assert.equal(messageIdOf({}, 'f'), 'f');
+});
+
+test('turn token deltas are per-turn and shaped for ACP quota metadata', () => {
+  assert.deepEqual(turnTokenCount({tokens: {input: 10, output: 5, cacheRead: 20, cacheWrite: 2, total: 37}},
+    {tokens: {input: 15, output: 9, cacheRead: 25, cacheWrite: 4, total: 53}}),
+  {input_tokens: 5, output_tokens: 4, cached_read_input_tokens: 5, cache_creation_input_tokens: 2, total_tokens: 16});
+  assert.equal(turnTokenCount(null, {tokens: {input: 1, output: 2}}).total_tokens, 3);
+  assert.equal(turnTokenCount({}, {tokens: {input: 1, output: 2, cacheRead: 3, cacheWrite: 4, total: 10}}).total_tokens, 10);
+  assert.equal(turnTokenCount({}, {tokens: {input: 1, output: 1}}).total_tokens, 2);
+  assert.equal(turnTokenCount({}, null), null);
 });

@@ -1,5 +1,5 @@
 import {PiRpcClient, PiRpcError} from './pi-rpc.js';
-import {availableCommands, messageIdOf, promptPayload, toolCall, toolUpdate, usageUpdate} from './mapping.js';
+import {availableCommands, messageIdOf, promptPayload, toolCall, toolUpdate, turnTokenCount, usageUpdate} from './mapping.js';
 
 export const THINKING_LEVELS = ['off', 'minimal', 'low', 'medium', 'high', 'xhigh'];
 
@@ -42,6 +42,7 @@ export class PiSession {
     this.messageId = null;
     this.turnSeq = 0;
     this.turnId = null;
+    this.turnStartStats = null;
     this.closed = false;
   }
 
@@ -158,13 +159,17 @@ export class PiSession {
     this.active = false;
     this.current = null;
     this.turnId = null;
+    let meta;
     try {
       const stats = await this.rpc.getSessionStats();
       const update = usageUpdate(stats);
       if (update) await this.#notify(update);
+      const tokenCount = turnTokenCount(this.turnStartStats, stats);
+      if (tokenCount) meta = {quota: {token_count: tokenCount}};
     } catch {}
+    this.turnStartStats = null;
     await this.emitChain;
-    current?.resolve({stopReason: aborted ? 'cancelled' : 'end_turn'});
+    current?.resolve({stopReason: aborted ? 'cancelled' : 'end_turn', ...(meta ? {_meta: meta} : {})});
   }
 
   #exit(error) {
@@ -187,9 +192,10 @@ export class PiSession {
     const current = deferred();
     this.current = current;
     try {
+      try { this.turnStartStats = await this.rpc.getSessionStats(); } catch { this.turnStartStats = null; }
       const result = await this.rpc.prompt(payload.message || '[Image]', {images: payload.images});
       if (result?.disposition === 'handled') {
-        this.active = false; this.current = null; this.turnId = null;
+        this.active = false; this.current = null; this.turnId = null; this.turnStartStats = null;
         return {stopReason: 'end_turn'};
       }
       return await current.promise;
