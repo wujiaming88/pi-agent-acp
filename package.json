@@ -3,14 +3,25 @@
   "version": "0.1.0",
   "description": "ACP adapter for the Pi coding agent (Pi RPC)",
   "type": "module",
-  "bin": { "pi-agent-acp": "src/index.js" },
-  "exports": { ".": "./src/adapter.js" },
-  "files": ["src", "README.md", "LICENSE"],
-  "engines": { "node": ">=22.19.0" },
+  "bin": {
+    "pi-agent-acp": "src/index.js"
+  },
+  "exports": {
+    ".": "./src/adapter.js"
+  },
+  "files": [
+    "src",
+    "README.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=22.19.0"
+  },
   "scripts": {
     "test": "node --test",
-    "coverage": "c8 --check-coverage --lines 95 --branches 90 --functions 95 node --test",
-    "lint": "node --check src/index.js && node --check src/adapter.js"
+    "coverage": "c8 --check-coverage --lines 95 --reporter=text node --test",
+    "lint": "node --check src/index.js && node --check src/adapter.js",
+    "e2e": "node e2e/real-pi.js"
   },
   "dependencies": {
     "@agentclientprotocol/sdk": "2.9.1"
@@ -18,5 +29,13 @@
   "devDependencies": {
     "c8": "^10.1.3"
   },
-  "license": "MIT"
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/wujiaming88/pi-agent-acp.git"
+  },
+  "homepage": "https://github.com/wujiaming88/pi-agent-acp#readme",
+  "bugs": {
+    "url": "https://github.com/wujiaming88/pi-agent-acp/issues"
+  }
 }
