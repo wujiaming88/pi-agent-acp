@@ -1,6 +1,7 @@
 import {agent, methods, PROTOCOL_VERSION, RequestError} from '@agentclientprotocol/sdk';
 import {PiSession} from './session.js';
 import {PiRpcError} from './pi-rpc.js';
+import {availableCommands} from './mapping.js';
 
 const VERSION = '0.1.0';
 
@@ -29,7 +30,7 @@ export function createPiAgent({bin, spawn, env = process.env, requestTimeoutMs =
   function announceCommands(session) {
     // ACP clients only learn the session id from the session/new response. Send
     // the command list after that response has a chance to flush.
-    setTimeout(() => { void session.emitCommands().catch(() => {}); }, 0).unref?.();
+    for (const delay of [0, 500]) setTimeout(() => { void session.emitCommands().catch(() => {}); }, delay).unref?.();
   }
 
   async function openSession(params, client, requestedId) {
@@ -65,7 +66,7 @@ export function createPiAgent({bin, spawn, env = process.env, requestTimeoutMs =
         const session = await openSession(params, client);
         announceCommands(session);
         return {sessionId: session.id, configOptions: session.configOptions(),
-          _meta: {pi: {sessionId: session.id, sessionFile: session.state?.sessionFile || null}}};
+          _meta: {pi: {sessionId: session.id, sessionFile: session.state?.sessionFile || null, commands: availableCommands(session.commands)}}};
       } catch (error) { throw requestError(error); }
     })
     .onRequest(methods.agent.session.load, async ({params, client}) => {
@@ -75,7 +76,7 @@ export function createPiAgent({bin, spawn, env = process.env, requestTimeoutMs =
         const session = await openSession({...params, sessionId: undefined}, client, params.sessionId);
         announceCommands(session);
         return {configOptions: session.configOptions(),
-          _meta: {pi: {sessionId: session.id, sessionFile: session.state?.sessionFile || null}}};
+          _meta: {pi: {sessionId: session.id, sessionFile: session.state?.sessionFile || null, commands: availableCommands(session.commands)}}};
       } catch (error) { throw requestError(error); }
     })
     .onRequest(methods.agent.session.resume, async ({params, client}) => {
@@ -85,7 +86,7 @@ export function createPiAgent({bin, spawn, env = process.env, requestTimeoutMs =
         const session = await openSession({...params, sessionId: undefined}, client, params.sessionId);
         announceCommands(session);
         return {configOptions: session.configOptions(),
-          _meta: {pi: {sessionId: session.id, sessionFile: session.state?.sessionFile || null}}};
+          _meta: {pi: {sessionId: session.id, sessionFile: session.state?.sessionFile || null, commands: availableCommands(session.commands)}}};
       } catch (error) { throw requestError(error); }
     })
     .onRequest(methods.agent.session.prompt, async ({params}) => {

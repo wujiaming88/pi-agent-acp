@@ -4,7 +4,7 @@ import {client, methods, ndJsonStream} from '@agentclientprotocol/sdk';
 import {createPiAgent} from '../src/adapter.js';
 
 class FakeSession {
-  constructor(opts) { this.opts = opts; this.id = opts.sessionId || 'pi-session'; this.state = {sessionFile: '/tmp/pi.jsonl'}; this.closed = 0; }
+  constructor(opts) { this.opts = opts; this.id = opts.sessionId || 'pi-session'; this.state = {sessionFile: '/tmp/pi.jsonl'}; this.commands = [{name: 'skill:test', description: 'test'}]; this.closed = 0; }
   async start() { if (this.opts.startError) throw this.opts.startError; }
   configOptions() { return [{id: 'model', name: 'Model', category: 'model', type: 'select', currentValue: 'local/m', options: [{value: 'local/m', name: 'm'}]}]; }
   async prompt(blocks) { this.promptBlocks = blocks; return {stopReason: 'end_turn'}; }
@@ -54,6 +54,7 @@ test('creates, prompts, steers, configures and closes one Pi session', async t =
   await f.run(async ctx => {
     const result = await ctx.request(methods.agent.session.new, {cwd: '/tmp', mcpServers: []});
     assert.equal(result.sessionId, 'pi-session');
+    assert.deepEqual(result._meta.pi.commands, [{name: 'skill:test', description: 'test'}]);
     await new Promise(resolve => setTimeout(resolve, 10));
     assert.equal(f.app.sessions.get('pi-session').commandsEmitted, true);
     assert.equal(f.created[0].sessionId, null);

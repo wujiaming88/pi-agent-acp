@@ -48,8 +48,9 @@ try {
   assert(sessionId, 'session id');
   await new Promise(resolve => setTimeout(resolve, 100));
   const commandUpdate = updates.find(update => update.sessionUpdate === 'available_commands_update');
-  assert(commandUpdate && Array.isArray(commandUpdate.availableCommands) && commandUpdate.availableCommands.length > 0, 'Pi commands were not announced after session/new');
-  console.log('SESSION', sessionId, 'COMMANDS', commandUpdate.availableCommands.length);
+  const responseCommands = created._meta?.pi?.commands;
+  assert((Array.isArray(responseCommands) && responseCommands.length > 0) || (commandUpdate && Array.isArray(commandUpdate.availableCommands) && commandUpdate.availableCommands.length > 0), 'Pi commands were not announced after session/new');
+  console.log('SESSION', sessionId, 'COMMANDS', (responseCommands || commandUpdate.availableCommands).length);
 
   resetUpdates();
   const first = await timeout(ctx.request(methods.agent.session.prompt, {sessionId, prompt: [{type: 'text', text: 'Reply with exactly PI_E2E_OK and no other text.'}]}), 180000, 'text prompt');
