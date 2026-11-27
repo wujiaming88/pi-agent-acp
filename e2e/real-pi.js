@@ -79,6 +79,15 @@ try {
   assert(textOf().includes('PI_STEER_OK'), `steer response: ${textOf()}`);
   console.log('STEER_OK', textOf().slice(0, 200));
 
+  resetUpdates();
+  const forked = await timeout(ctx.request('session/fork', {sessionId, cwd, mcpServers: []}), 60000, 'session/fork');
+  assert(forked.sessionId && forked.sessionId !== sessionId, `fork id ${JSON.stringify(forked)}`);
+  const forkPrompt = await timeout(ctx.request(methods.agent.session.prompt, {sessionId: forked.sessionId,
+    prompt: [{type: 'text', text: 'Reply with exactly PI_FORK_OK and no other text.'}]}), 180000, 'fork prompt');
+  assert(forkPrompt.stopReason === 'end_turn', `fork stopReason ${forkPrompt.stopReason}`);
+  assert(textOf().includes('PI_FORK_OK'), `fork response: ${textOf()}`);
+  console.log('FORK_OK', forked.sessionId, textOf().slice(0, 100));
+  await timeout(ctx.request(methods.agent.session.close, {sessionId: forked.sessionId}), 30000, 'fork close');
   await timeout(ctx.request(methods.agent.session.close, {sessionId}), 30000, 'session/close');
   const loaded = await timeout(ctx.request(methods.agent.session.load, {sessionId, cwd, mcpServers: []}), 30000, 'session/load');
   assert(loaded._meta.pi.sessionId === sessionId, `loaded ${JSON.stringify(loaded._meta)}`);

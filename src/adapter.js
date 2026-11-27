@@ -33,9 +33,9 @@ export function createPiAgent({bin, spawn, env = process.env, requestTimeoutMs =
     for (const delay of [0, 500]) setTimeout(() => { void session.emitCommands().catch(() => {}); }, delay).unref?.();
   }
 
-  async function openSession(params, client, requestedId) {
+  async function openSession(params, client, requestedId, forkSessionId = null) {
     assertSessionRequest(params);
-    const session = createSession({client, cwd: params.cwd, sessionId: requestedId || null, bin, spawn, env, requestTimeoutMs});
+    const session = createSession({client, cwd: params.cwd, sessionId: requestedId || null, forkSessionId, bin, spawn, env, requestTimeoutMs});
     try { await session.start(); }
     catch (error) { try { await session.close(); } catch {} throw requestError(error); }
     if (!session.id) throw new RequestError(-32603, 'Pi did not return a session id');
@@ -56,7 +56,7 @@ export function createPiAgent({bin, spawn, env = process.env, requestTimeoutMs =
       agentCapabilities: {
         loadSession: true,
         promptCapabilities: {image: true, embeddedContext: false},
-        sessionCapabilities: {resume: {}, close: {}},
+        sessionCapabilities: {fork: {}, resume: {}, close: {}},
       },
       agentInfo: {name: 'pi-agent-acp', version: VERSION},
       _meta: {steering: {supported: true, priorities: ['later']}},
@@ -86,6 +86,17 @@ export function createPiAgent({bin, spawn, env = process.env, requestTimeoutMs =
         const session = await openSession({...params, sessionId: undefined}, client, params.sessionId);
         announceCommands(session);
         return {configOptions: session.configOptions(),
+          _meta: {pi: {sessionId: session.id, sessionFile: session.state?.sessionFile || null, commands: availableCommands(session.commands)}}};
+      } catch (error) { throw requestError(error); }
+    })
+    .onRequest('session/fork', params => params, async ({params, client}) => {
+      try {
+        assertSessionRequest(params);
+        if (typeof params.sessionId !== 'string' || !params.sessionId) throw new RequestError(-32602, 'sessionId is required');
+        const session = await openSession({...params, sessionId: undefined}, client, null, params.sessionId);
+        if (session.id === params.sessionId) throw new RequestError(-32603, 'Pi fork must create a distinct session', {code: 'fork_invalid_response'});
+        announceCommands(session);
+        return {sessionId: session.id, configOptions: session.configOptions(),
           _meta: {pi: {sessionId: session.id, sessionFile: session.state?.sessionFile || null, commands: availableCommands(session.commands)}}};
       } catch (error) { throw requestError(error); }
     })

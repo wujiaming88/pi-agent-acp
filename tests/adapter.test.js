@@ -4,7 +4,7 @@ import {client, methods, ndJsonStream} from '@agentclientprotocol/sdk';
 import {createPiAgent} from '../src/adapter.js';
 
 class FakeSession {
-  constructor(opts) { this.opts = opts; this.id = opts.sessionId || 'pi-session'; this.state = {sessionFile: '/tmp/pi.jsonl'}; this.commands = [{name: 'skill:test', description: 'test'}]; this.closed = 0; }
+  constructor(opts) { this.opts = opts; this.forkSessionId = opts.forkSessionId; this.id = opts.forkSessionId ? 'pi-forked' : opts.sessionId || 'pi-session'; this.state = {sessionFile: '/tmp/pi.jsonl'}; this.commands = [{name: 'skill:test', description: 'test'}]; this.closed = 0; }
   async start() { if (this.opts.startError) throw this.opts.startError; }
   configOptions() { return [{id: 'model', name: 'Model', category: 'model', type: 'select', currentValue: 'local/m', options: [{value: 'local/m', name: 'm'}]}]; }
   async prompt(blocks) { this.promptBlocks = blocks; return {stopReason: 'end_turn'}; }
@@ -91,6 +91,16 @@ test('loads and resumes Pi sessions by requested id', async t => {
   });
 });
 
+test('forks a Pi session with a distinct id and announces its commands', async t => {
+  const f = await fixture(t);
+  await f.run(async ctx => {
+    const created = await ctx.request(methods.agent.session.new, {cwd: '/tmp', mcpServers: []});
+    const forked = await ctx.request('session/fork', {sessionId: created.sessionId, cwd: '/tmp', mcpServers: []});
+    assert.equal(forked.sessionId, 'pi-forked');
+    assert.deepEqual(forked._meta.pi.commands, [{name: 'skill:test', description: 'test'}]);
+    assert.equal(f.created.at(-1).forkSessionId, 'pi-session');
+  });
+});
 test('rejects unsupported session setup, unknown ids and duplicate sessions', async t => {
   const f = await fixture(t);
   await f.run(async ctx => {

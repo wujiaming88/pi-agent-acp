@@ -19,12 +19,13 @@ function modelValue(model) {
  * adapter only translates ACP prompts/updates and keeps no second transcript.
  */
 export class PiSession {
-  constructor({client, cwd, sessionId = null, bin, spawn, env, requestTimeoutMs = 30000, rpcFactory = null}) {
+  constructor({client, cwd, sessionId = null, forkSessionId = null, bin, spawn, env, requestTimeoutMs = 30000, rpcFactory = null}) {
     if (!client) throw new Error('ACP client context is required');
     if (typeof cwd !== 'string' || !cwd.startsWith('/')) throw new PiRpcError('Session cwd must be absolute', {code: 'bad_cwd'});
     this.client = client;
     this.cwd = cwd;
     this.requestedId = sessionId;
+    this.forkSessionId = forkSessionId;
     this.bin = bin;
     this.spawn = spawn;
     this.env = env;
@@ -49,7 +50,8 @@ export class PiSession {
 
   async start() {
     const args = [];
-    if (this.requestedId) args.push('--session', this.requestedId);
+    if (this.forkSessionId) args.push('--fork', this.forkSessionId);
+    else if (this.requestedId) args.push('--session', this.requestedId);
     if (this.env?.PI_ACP_SESSION_DIR) args.push('--session-dir', this.env.PI_ACP_SESSION_DIR);
     if (this.env?.PI_ACP_NO_EXTENSIONS === '1') args.push('--no-extensions');
     this.rpc = this.rpcFactory ? this.rpcFactory({bin: this.bin, args, cwd: this.cwd, env: this.env, spawn: this.spawn, requestTimeoutMs: this.requestTimeoutMs})
@@ -60,8 +62,8 @@ export class PiSession {
     try { this.state = await this.rpc.getState(); }
     catch (error) {
       await this.rpc.close();
-      throw new PiRpcError(this.requestedId ? `Pi session not found or could not be loaded: ${this.requestedId}` : `Could not initialize Pi: ${error.message}`,
-        {code: this.requestedId ? 'session_not_found' : 'pi_initialize_failed', cause: error});
+      throw new PiRpcError(this.forkSessionId ? `Pi session could not be forked: ${this.forkSessionId}` : this.requestedId ? `Pi session not found or could not be loaded: ${this.requestedId}` : `Could not initialize Pi: ${error.message}`,
+        {code: this.forkSessionId || this.requestedId ? 'session_not_found' : 'pi_initialize_failed', cause: error});
     }
     this.id = this.state?.sessionId || this.requestedId;
     if (!this.id) throw new PiRpcError('Pi did not return a session id', {code: 'pi_protocol_error'});
