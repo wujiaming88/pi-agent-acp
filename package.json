@@ -1,6 +1,6 @@
 {
   "name": "@wujiaming88/pi-agent-acp",
-  "version": "0.1.4",
+  "version": "0.1.5",
   "description": "ACP adapter for the Pi coding agent (Pi RPC)",
   "type": "module",
   "bin": {

@@ -74,6 +74,16 @@ test('starts Pi, emits available commands/config and maps text, thinking, tool a
   assert.ok(values.some(update => update.sessionUpdate === 'usage_update' && update.used === 12));
 });
 
+test('surfaces a Pi assistant error instead of a silent empty end_turn', async t => {
+  const f = fixture(t);
+  await f.session.start();
+  const prompt = f.session.prompt([{type: 'text', text: 'hello'}]);
+  await tick();
+  f.rpc.emit('event', {type: 'message_end', message: {role: 'assistant', stopReason: 'error', errorMessage: '401 Invalid API key'}});
+  f.rpc.emit('event', {type: 'agent_settled', aborted: false});
+  await assert.rejects(prompt, {code: 'pi_model_error', message: /401 Invalid API key/});
+  assert.equal(f.session.active, false);
+});
 test('prompt handled by Pi extension resolves without waiting for agent_settled', async t => {
   const f = fixture(t, {promptResult: {disposition: 'handled'}});
   await f.session.start();

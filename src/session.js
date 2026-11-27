@@ -43,6 +43,7 @@ export class PiSession {
     this.turnSeq = 0;
     this.turnId = null;
     this.turnStartStats = null;
+    this.turnError = null;
     this.closed = false;
   }
 
@@ -84,6 +85,7 @@ export class PiSession {
     switch (event?.type) {
       case 'message_start':
         this.messageId = messageIdOf(event.message, `pi-${this.turnId || 'session'}-${++this.messageSeq}`);
+        if (event.message?.role === 'assistant' && event.message.stopReason === 'error') this.turnError = event.message.errorMessage || 'Pi model request failed';
         break;
       case 'message_update': {
         const update = event.assistantMessageEvent;
@@ -107,6 +109,9 @@ export class PiSession {
         break;
       case 'session_info_changed':
         if (typeof event.name === 'string') await this.#notify({sessionUpdate: 'session_info_update', title: event.name});
+        break;
+      case 'message_end':
+        if (event.message?.role === 'assistant' && event.message.stopReason === 'error') this.turnError = event.message.errorMessage || 'Pi model request failed';
         break;
       case 'agent_settled':
         await this.#settle(event.aborted === true);
@@ -173,6 +178,13 @@ export class PiSession {
     } catch {}
     this.turnStartStats = null;
     await this.emitChain;
+    if (!aborted && this.turnError) {
+      const error = new PiRpcError(this.turnError, {code: 'pi_model_error'});
+      this.turnError = null;
+      current?.reject(error);
+      return;
+    }
+    this.turnError = null;
     current?.resolve({stopReason: aborted ? 'cancelled' : 'end_turn', ...(meta ? {_meta: meta} : {})});
   }
 
@@ -199,7 +211,7 @@ export class PiSession {
       try { this.turnStartStats = await this.rpc.getSessionStats(); } catch { this.turnStartStats = null; }
       const result = await this.rpc.prompt(payload.message || '[Image]', {images: payload.images});
       if (result?.disposition === 'handled') {
-        this.active = false; this.current = null; this.turnId = null; this.turnStartStats = null;
+        this.active = false; this.current = null; this.turnId = null; this.turnStartStats = null; this.turnError = null;
         return {stopReason: 'end_turn'};
       }
       return await current.promise;
