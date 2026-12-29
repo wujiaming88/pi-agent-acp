@@ -33,3 +33,25 @@ rm -rf "$tmp"
 ```
 
 The compaction step needs the short E2E conversation to be compactable, so the temporary agent directory sets `compaction.keepRecentTokens` and `compaction.reserveTokens` to `0`; Pi's defaults (20000 and 16384) need a much larger session.
+
+## ACP v2 preview
+
+`real-pi-v2.js` launches the same adapter with the ACP v2 preview client from `@agentclientprotocol/sdk/experimental/v2`. It requires a configured Pi and spends model tokens, but does not need the `pi-acp-e2e` extension fixture or the compaction settings. It verifies:
+
+1. v2 `initialize` (`protocolVersion: 2`, `info`, `capabilities`)
+2. `session/new` with v2 `configOptions` and `availableCommands`
+3. `session/set_title` and a thinking-level `session/set_config_option`
+4. immediate `session/prompt` acceptance with `messageId`, `user_message`, text streaming and idle `state_update`
+5. a real `bash` tool call reported as `tool_call_update`
+6. `session/list` with the cwd filter
+7. `session/close` + `session/resume` without replay, including the current `state_update`
+8. clean adapter shutdown
+
+```bash
+tmp=$(mktemp -d)
+cp -R ~/.pi/agent/. "$tmp/"
+PI_E2E_CWD=/tmp PI_E2E_BIN=pi PI_CODING_AGENT_DIR="$tmp" npm run e2e:v2
+rm -rf "$tmp"
+```
+
+`session/resume` with `replayFrom` is intentionally rejected with `-32602` in this preview; it is covered by unit tests rather than this E2E.
