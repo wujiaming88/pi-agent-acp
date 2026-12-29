@@ -3,7 +3,7 @@ import {PiSession} from './session.js';
 import {PiRpcError} from './pi-rpc.js';
 import {availableCommands} from './mapping.js';
 
-const VERSION = '0.3.0';
+const VERSION = '0.3.1';
 
 function requestError(error, fallback = 'Pi ACP request failed') {
   if (error instanceof RequestError) return error;
