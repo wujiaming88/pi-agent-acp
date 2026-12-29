@@ -51,7 +51,7 @@ npm run lint
 - 使用 ESM（`"type": "module"`）和 Node.js 22+（`engines` 当前为 `>=22.19.0`）。
 - `stdout` 只用于 ACP JSONL 协议输出；诊断信息写 `stderr`，不要在 `stdout` 打印日志。
 - 保持 Pi 1.6.1+ 兼容：Pi 新版本才有的 RPC 命令或能力要探测/回退，不要假设远端一定有；涉及 ACP 新能力时按客户端声明的 capability 决定是否发送。
-- ACP v2 目前是 Preview，协议与 SDK API 可能变化。v1 和 v2 的实现要保持独立分支（v1 走默认入口，v2 走 `experimental/v2`），不要混用两个入口的 app 类；新增 v2 能力前先核对客户端 capability 和 v2 规范。v2 的 `replayFrom` 暂不支持，必须明确以 `-32602` 拒绝，不能静默忽略。
+- ACP v2 目前是 Preview，协议与 SDK API 可能变化。v1 和 v2 的实现要保持独立分支（v1 走默认入口，v2 走 `experimental/v2/unstable`），不要混用两个入口的 app 类；新增 v2 能力前先核对客户端 capability 和 v2 规范。v2 的 `replayFrom` 暂不支持，必须明确以 `-32602` 拒绝，不能静默忽略；`session/fork` 使用 v2 unstable 入口，必须同时广告 `session.fork` 能力。
 - 不要把客户端/适配器未声明或未上报的数据合成出来；未知能力应省略或明确降级。
 - 不要提交 `node_modules/`、`coverage/`、日志、临时 agent 目录或密钥文件。
 

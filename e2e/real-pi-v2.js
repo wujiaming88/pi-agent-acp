@@ -2,7 +2,7 @@
 // Real E2E for the ACP v2 preview endpoint: runs the adapter against the installed Pi CLI and a real model.
 // This is intentionally separate from unit tests; it spends model tokens.
 import {spawn} from 'node:child_process';
-import {client, methods, ndJsonStream} from '@agentclientprotocol/sdk/experimental/v2';
+import {client, methods, ndJsonStream} from '@agentclientprotocol/sdk/experimental/v2/unstable';
 
 const cwd = process.env.PI_E2E_CWD || process.cwd();
 const adapter = new URL('../src/index.js', import.meta.url).pathname;
@@ -90,6 +90,16 @@ try {
   assert(updates.some(update => update.sessionUpdate === 'tool_call_update' && update.status === 'completed'), 'completed tool call');
   assert(textOf().includes('PI_V2_TOOL_OK'), `tool response: ${textOf()}`);
   console.log('TOOL_OK', textOf().slice(0, 200));
+
+  resetUpdates();
+  const forked = await timeout(ctx.request(methods.agent.session.fork, {sessionId, cwd, mcpServers: []}), 60000, 'session/fork');
+  assert(forked.sessionId && forked.sessionId !== sessionId, `fork id ${JSON.stringify(forked)}`);
+  await timeout(ctx.request(methods.agent.session.prompt, {sessionId: forked.sessionId,
+    prompt: [{type: 'text', text: 'Reply with exactly PI_V2_FORK_OK and no other text.'}]}), 30000, 'fork prompt');
+  await waitFor(() => idle()?.stopReason === 'end_turn', 180000, 'fork idle');
+  assert(textOf().includes('PI_V2_FORK_OK'), `fork response: ${textOf()}`);
+  console.log('FORK_OK', forked.sessionId, textOf().slice(0, 100));
+  await timeout(ctx.request(methods.agent.session.close, {sessionId: forked.sessionId}), 30000, 'fork close');
 
   const listed = await timeout(ctx.request(methods.agent.session.list, {cwd}), 30000, 'session/list');
   assert(listed.sessions.some(session => session.sessionId === sessionId), 'session/list did not include the session');
