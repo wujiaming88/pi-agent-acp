@@ -23,10 +23,14 @@ This is an independent adapter, not a wrapper around `pi-acp`. It uses `@agentcl
 
 ### ACP v2 preview
 
-- `initialize` with `protocolVersion: 2`, `info`, `capabilities` and `session.prompt.image` / `session.title`
-- `session/new`, `session/list`, `session/resume`, `session/close`, `session/prompt`, `session/cancel`, and `session/fork` (v2 unstable)
-- Immediate `session/prompt` acceptance with `messageId`, `user_message` echo, and `state_update` (`running` / `idle`)
-- ACP v2 message, thought, tool-call, config, title, usage, compaction and notice updates
+- `initialize` with `protocolVersion: 2`, `info`, `capabilities`, `session.prompt.image` / `session.prompt.embeddedContext`, `session.title`, `session.options`, `session.delete`, `session.systemPrompt` (append and override), and `session.fork`
+- `session/new`, `session/list`, `session/options`, `session/delete`, `session/resume`, `session/close`, `session/prompt`, `session/cancel`, and `session/fork` (v2 unstable)
+- Immediate `session/prompt` acceptance with `messageId`, `user_message` echo, and `state_update` (`running`, `requires_action` while an extension dialog is pending, `idle`)
+- `session/new`, `session/resume`, and `session/fork` accept initial `configOptions`; malformed, duplicate, or unsupported-type entries are rejected, while unknown options or values the current session does not accept are ignored without `config_option_update`
+- `session/options` previews the model, thinking level, and commands without persisting a session, using Pi's `--no-session` mode
+- `systemPrompt` append/override maps to Pi's `--append-system-prompt` / `--system-prompt`; only text content blocks are accepted
+- Prompt `embeddedContext` text resources are forwarded as embedded resource text; binary resources are rejected
+- ACP v2 message, thought, tool-call, config, title, usage, compaction, notice, and `tool_call_content_chunk` updates
 - ACP v2 permission requests (`title` + `subject.tool_call`) and form elicitation
 - Prompt `idempotencyKey` handling for the active session
 - `session/resume` without replay returns the current `state_update` before the response
@@ -58,9 +62,9 @@ It is an ACP stdio server. Point an ACP client at the `pi-agent-acp` executable;
 
 - Pi has no ACP per-tool permission model. Extension `confirm`/`select` dialogs are surfaced through ACP permission requests; built-in tools execute under Pi's own tool policy.
 - ACP MCP servers and `additionalDirectories` are rejected rather than silently ignored. Configure MCP in Pi itself.
-- `systemPrompt` is rejected; configure Pi's prompt files instead.
+- `systemPrompt` supports text blocks in `append` and `override` modes. Other content block types are rejected with `-32602`.
 - ACP `session/load` reattaches Pi's session file but does not replay its transcript into the ACP client.
-- ACP v2 is in Preview and its wire protocol can change. `session/load` is v1-only; v2 `session/fork` comes from the v2 unstable entrypoint. In v2, `session/resume` with `replayFrom` is rejected with `-32602` rather than silently ignoring replay; `session/list` reads Pi's session files, returns matching sessions without pagination, and does not advertise `session/delete`, `session/options`, MCP, `additionalDirectories` or `systemPrompt`. Initial `configOptions` on `session/new` are rejected because `session.options` is not advertised. Resume without replay synchronizes current state only, and prompt idempotency keys are retained for the active session.
+- ACP v2 is in Preview and its wire protocol can change. `session/load` is v1-only; v2 `session/fork` comes from the v2 unstable entrypoint. In v2, `session/resume` with `replayFrom` is rejected with `-32602` rather than silently ignoring replay; `session/list` reads Pi's session files and returns matching sessions without pagination; `session/delete` removes Pi's session file. Pi v2 still does not advertise MCP, `additionalDirectories`, `session/status`, providers/quota/auth, native subagents, per-tool/terminal cancellation, or rewind/archive. Resume without replay synchronizes current state only, and prompt idempotency keys are retained for the active session.
 - Embedded binary resources are rejected; images and path/resource links are supported.
 - Pi extension `input`/`editor` require a client that advertises ACP form elicitation; otherwise they are declined. `notify` requires the client's `session.notices` capability. Fire-and-forget methods without an ACP equivalent (`setStatus`, `setWidget`, `set_editor_text`) are ignored. Compaction updates require `session.compaction`.
 
@@ -78,4 +82,4 @@ PI_E2E_CWD=/path/to/workspace npm run e2e
 PI_E2E_CWD=/path/to/workspace npm run e2e:v2
 ```
 
-The v1 E2E covers real text streaming, a real bash tool call, native steering during a running turn, thinking-level discovery/change, session title, extension UI input/editor/notify, compaction, fork, `session/load`, and clean process shutdown. The v2 E2E covers v2 initialization, session setup, title, config change, prompt acceptance, text/tool updates, session listing, close/resume without replay, and clean shutdown.
+The v1 E2E covers real text streaming, a real bash tool call, native steering during a running turn, thinking-level discovery/change, session title, extension UI input/editor/notify, compaction, fork, `session/load`, and clean process shutdown. The v2 E2E covers v2 initialization, options preview, initial config options, system prompt, embedded context, title, config change, prompt acceptance, text/tool updates, session listing, deletion, close/resume without replay, and clean shutdown.
