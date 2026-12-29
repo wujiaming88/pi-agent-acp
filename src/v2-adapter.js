@@ -1,4 +1,4 @@
-import {agent, methods, PROTOCOL_VERSION, RequestError} from '@agentclientprotocol/sdk/experimental/v2';
+import {agent, methods, PROTOCOL_VERSION, RequestError} from '@agentclientprotocol/sdk/experimental/v2/unstable';
 import {PiSession} from './session.js';
 import {requestError, assertSessionRequest} from './common.js';
 import {availableCommandsV2, configOptionsV2} from './v2-mapping.js';
@@ -20,12 +20,12 @@ export function createPiV2Agent({bin, spawn, env = process.env, requestTimeoutMs
     for (const delay of [0, 500]) setTimeout(() => { void announce(); }, delay).unref?.();
   }
 
-  async function openSession(params, client, requestedId = null) {
+  async function openSession(params, client, requestedId = null, forkSessionId = null) {
     assertSessionRequest(params);
     if (Array.isArray(params.configOptions) && params.configOptions.length) {
       throw new RequestError(-32602, 'Pi ACP does not support initial configOptions', {code: 'config_options_unsupported'});
     }
-    const session = createSession({client, cwd: params.cwd, sessionId: requestedId || null, bin, spawn, env, requestTimeoutMs, clientCapabilities, protocol: 'v2'});
+    const session = createSession({client, cwd: params.cwd, sessionId: requestedId || null, forkSessionId, bin, spawn, env, requestTimeoutMs, clientCapabilities, protocol: 'v2'});
     try { await session.start(); }
     catch (error) { try { await session.close(); } catch {} throw requestError(error); }
     if (!session.id) throw new RequestError(-32603, 'Pi did not return a session id');
@@ -52,6 +52,7 @@ export function createPiV2Agent({bin, spawn, env = process.env, requestTimeoutMs
           session: {
             prompt: {image: {}},
             title: {},
+            fork: {},
           },
         },
         _meta: {steering: {supported: true, priorities: ['later']}},
@@ -88,6 +89,21 @@ export function createPiV2Agent({bin, spawn, env = process.env, requestTimeoutMs
           configOptions: configOptionsV2(session.configOptions()),
           availableCommands: availableCommandsV2(session.commands),
         };
+      } catch (error) { throw requestError(error); }
+    })
+    .onRequest(methods.agent.session.fork, async ({params, client}) => {
+      try {
+        assertSessionRequest(params);
+        if (typeof params.sessionId !== 'string' || !params.sessionId) throw new RequestError(-32602, 'sessionId is required');
+        if (params.cursorId !== undefined && params.cursorId !== null) {
+          throw new RequestError(-32602, 'Pi ACP does not support fork cursors', {code: 'fork_cursor_unsupported'});
+        }
+        if (Array.isArray(params.configOptions) && params.configOptions.length) {
+          throw new RequestError(-32602, 'Pi ACP does not support initial configOptions', {code: 'config_options_unsupported'});
+        }
+        const session = await openSession(params, client, null, params.sessionId);
+        if (session.id === params.sessionId) throw new RequestError(-32603, 'Pi fork must create a distinct session', {code: 'fork_invalid_response'});
+        return {sessionId: session.id, configOptions: configOptionsV2(session.configOptions()), availableCommands: availableCommandsV2(session.commands)};
       } catch (error) { throw requestError(error); }
     })
     .onRequest(methods.agent.session.prompt, async ({params}) => {

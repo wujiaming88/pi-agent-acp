@@ -24,7 +24,7 @@ This is an independent adapter, not a wrapper around `pi-acp`. It uses `@agentcl
 ### ACP v2 preview
 
 - `initialize` with `protocolVersion: 2`, `info`, `capabilities` and `session.prompt.image` / `session.title`
-- `session/new`, `session/list`, `session/resume`, `session/close`, `session/prompt`, `session/cancel`
+- `session/new`, `session/list`, `session/resume`, `session/close`, `session/prompt`, `session/cancel`, and `session/fork` (v2 unstable)
 - Immediate `session/prompt` acceptance with `messageId`, `user_message` echo, and `state_update` (`running` / `idle`)
 - ACP v2 message, thought, tool-call, config, title, usage, compaction and notice updates
 - ACP v2 permission requests (`title` + `subject.tool_call`) and form elicitation
@@ -60,7 +60,7 @@ It is an ACP stdio server. Point an ACP client at the `pi-agent-acp` executable;
 - ACP MCP servers and `additionalDirectories` are rejected rather than silently ignored. Configure MCP in Pi itself.
 - `systemPrompt` is rejected; configure Pi's prompt files instead.
 - ACP `session/load` reattaches Pi's session file but does not replay its transcript into the ACP client.
-- ACP v2 is in Preview and its wire protocol can change. `session/load` and `session/fork` are v1-only. In v2, `session/resume` with `replayFrom` is rejected with `-32602` rather than silently ignoring replay; `session/list` reads Pi's session files, returns matching sessions without pagination, and does not advertise `session/delete`, `session/options`, MCP, `additionalDirectories` or `systemPrompt`. Initial `configOptions` on `session/new` are rejected because `session.options` is not advertised. Resume without replay synchronizes current state only, and prompt idempotency keys are retained for the active session.
+- ACP v2 is in Preview and its wire protocol can change. `session/load` is v1-only; v2 `session/fork` comes from the v2 unstable entrypoint. In v2, `session/resume` with `replayFrom` is rejected with `-32602` rather than silently ignoring replay; `session/list` reads Pi's session files, returns matching sessions without pagination, and does not advertise `session/delete`, `session/options`, MCP, `additionalDirectories` or `systemPrompt`. Initial `configOptions` on `session/new` are rejected because `session.options` is not advertised. Resume without replay synchronizes current state only, and prompt idempotency keys are retained for the active session.
 - Embedded binary resources are rejected; images and path/resource links are supported.
 - Pi extension `input`/`editor` require a client that advertises ACP form elicitation; otherwise they are declined. `notify` requires the client's `session.notices` capability. Fire-and-forget methods without an ACP equivalent (`setStatus`, `setWidget`, `set_editor_text`) are ignored. Compaction updates require `session.compaction`.
 

@@ -5,13 +5,15 @@ import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {readFileSync} from 'node:fs';
 import {client as clientV2, methods as methodsV2, ndJsonStream as ndJsonStreamV2} from '@agentclientprotocol/sdk/experimental/v2';
+import {client as clientV2Unstable, methods as methodsV2Unstable, ndJsonStream as ndJsonStreamV2Unstable} from '@agentclientprotocol/sdk/experimental/v2/unstable';
 import {client as clientV1, methods as methodsV1, ndJsonStream as ndJsonStreamV1} from '@agentclientprotocol/sdk';
 import {createPiAgent} from '../src/adapter.js';
 
 class FakeV2Session {
   constructor(opts) {
     this.opts = opts; this.protocol = opts.protocol; this.client = opts.client; this.clientCapabilities = opts.clientCapabilities;
-    this.id = opts.sessionId || 'pi-v2-session';
+    this.forkSessionId = opts.forkSessionId;
+    this.id = opts.forkSessionId ? 'pi-v2-forked' : opts.sessionId || 'pi-v2-session';
     this.commands = [{name: 'skill:test', description: 'test'}];
     this.state = {sessionFile: '/tmp/pi.jsonl'};
     this.closed = 0; this.cancelled = 0; this.promptCalls = 0; this.active = false;
@@ -44,17 +46,21 @@ async function fixture(t, options = {}) {
     env: options.env || process.env,
     v2SessionFactory: opts => { created.push(opts); return options.sessionFactory ? options.sessionFactory(opts) : new FakeV2Session(opts); },
   });
-  const acp = clientV2()
-    .onNotification(methodsV2.client.session.update, ({params}) => { updates.push(params); })
-    .onRequest(methodsV2.client.session.requestPermission, async () => options.permission || {outcome: {outcome: 'selected', optionId: 'yes'}})
-    .onRequest(methodsV2.client.elicitation.create, async () => options.elicitation || {action: 'decline'});
+  const unstable = options.unstable === true;
+  const clientImpl = unstable ? clientV2Unstable : clientV2;
+  const methodsImpl = unstable ? methodsV2Unstable : methodsV2;
+  const ndJson = unstable ? ndJsonStreamV2Unstable : ndJsonStreamV2;
+  const acp = clientImpl()
+    .onNotification(methodsImpl.client.session.update, ({params}) => { updates.push(params); })
+    .onRequest(methodsImpl.client.session.requestPermission, async () => options.permission || {outcome: {outcome: 'selected', optionId: 'yes'}})
+    .onRequest(methodsImpl.client.elicitation.create, async () => options.elicitation || {action: 'decline'});
   const toAgent = new TransformStream();
   const toClient = new TransformStream();
-  const agentConnection = pi.router.connect(ndJsonStreamV2(toClient.writable, toAgent.readable));
-  const clientConnection = acp.connect(ndJsonStreamV2(toAgent.writable, toClient.readable));
+  const agentConnection = pi.router.connect(ndJson(toClient.writable, toAgent.readable));
+  const clientConnection = acp.connect(ndJson(toAgent.writable, toClient.readable));
   const run = async fn => {
-    await clientConnection.agent.request(methodsV2.agent.initialize, {protocolVersion: 2, info: {name: 'test-client', version: '1.0'}, capabilities: options.clientCapabilities || {}});
-    return await fn(clientConnection.agent);
+    const init = await clientConnection.agent.request(methodsImpl.agent.initialize, {protocolVersion: 2, info: {name: 'test-client', version: '1.0'}, capabilities: options.clientCapabilities || {}});
+    return await fn(clientConnection.agent, init);
   };
   t.after(async () => {
     clientConnection.close();
@@ -121,6 +127,21 @@ test('creates a v2 session, returns v2 config/commands, and accepts prompts with
     assert.equal(f.pi.v2Sessions.get('pi-v2-session').cancelled, 1);
     await ctx.request(methodsV2.agent.session.close, {sessionId: 'pi-v2-session'});
     assert.equal(f.pi.v2Sessions.size, 0);
+  });
+});
+
+test('advertises and performs ACP v2 fork with the unstable entrypoint', async t => {
+  const f = await fixture(t, {unstable: true});
+  await f.run(async (ctx, init) => {
+    assert.deepEqual(init.capabilities.session.fork, {});
+    const created = await ctx.request(methodsV2Unstable.agent.session.new, {cwd: '/tmp', mcpServers: []});
+    const forked = await ctx.request(methodsV2Unstable.agent.session.fork, {sessionId: created.sessionId, cwd: '/tmp', mcpServers: []});
+    assert.equal(forked.sessionId, 'pi-v2-forked');
+    assert.equal(f.created.at(-1).forkSessionId, created.sessionId);
+    assert.equal(forked.configOptions[0].configId, 'model');
+    assert.deepEqual(forked.availableCommands, [{name: 'skill:test', description: 'test', type: 'command'}]);
+    await assert.rejects(ctx.request(methodsV2Unstable.agent.session.fork, {sessionId: created.sessionId, cwd: '/tmp', mcpServers: [], cursorId: 'cursor-1'}), /fork cursor/i);
+    await assert.rejects(ctx.request(methodsV2Unstable.agent.session.fork, {sessionId: created.sessionId, cwd: '/tmp', mcpServers: [], configOptions: [{configId: 'model', type: 'id', value: 'local/m'}]}), /configOptions/i);
   });
 });
 
