@@ -14,6 +14,7 @@ class FakeRpc extends EventEmitter {
     this.thinkingLevels = ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'];
     this.thinkingLevelsError = false;
     this.promptResult = promptResult;
+    this.promptError = null;
     this.prompts = []; this.steers = []; this.aborts = 0; this.sent = []; this.closed = 0;
     this.stats = {tokens: {input: 1, output: 1, cacheRead: 2, cacheWrite: 0, total: 4}, contextUsage: {tokens: 12, contextWindow: 100}};
   }
@@ -23,7 +24,7 @@ class FakeRpc extends EventEmitter {
   async getAvailableThinkingLevels() { if (this.thinkingLevelsError) throw new Error('levels'); return this.thinkingLevels; }
   async getCommands() { return this.commands; }
   async getSessionStats() { return this.stats; }
-  async prompt(message, options) { this.prompts.push({message, options}); return this.promptResult; }
+  async prompt(message, options) { this.prompts.push({message, options}); if (this.promptError) throw this.promptError; return this.promptResult; }
   async steer(message, options) { this.steers.push({message, options}); }
   async abort() { this.aborts++; }
   async setModel(provider, modelId) { this.set = {provider, modelId}; const found = this.models.find(model => model.provider === provider && model.id === modelId); if (found) this.state.model = found; }
@@ -38,11 +39,18 @@ function fixture(t, options = {}) {
   const updates = [], requests = [];
   const client = {
     notify: async (method, params) => { updates.push({method, params}); },
-    request: async (method, params) => {
-      requests.push({method, params});
+    request: async (method, params, requestOptions) => {
+      requests.push({method, params, options: requestOptions});
       if (method === 'elicitation/create') {
         const answer = options.elicitationResponse ?? {action: 'decline'};
         return typeof answer === 'function' ? await answer(params) : answer;
+      }
+      if (options.permissionDelayMs) {
+        return await new Promise((resolve, reject) => {
+          const signal = requestOptions?.cancellationSignal;
+          const timer = setTimeout(() => resolve(options.permissionResponse || {outcome: {outcome: 'selected', optionId: 'yes'}}), options.permissionDelayMs);
+          signal?.addEventListener('abort', () => { clearTimeout(timer); reject(new Error('request cancelled')); }, {once: true});
+        });
       }
       return options.permissionResponse || {outcome: {outcome: 'selected', optionId: 'yes'}};
     },
@@ -283,4 +291,97 @@ test('maps extension input/editor through ACP elicitation, notify through notice
   h.rpc.emit('event', {type: 'extension_ui_request', id: 'd', method: 'input', title: 'Text'});
   await tick();
   assert.deepEqual(h.rpc.sent.at(-1), {type: 'extension_ui_response', id: 'd', cancelled: true});
+});
+
+test('accepts ACP v2 prompts immediately and emits user message, running and idle states', async t => {
+  const f = fixture(t, {session: {protocol: 'v2'}});
+  await f.session.start();
+  const accepted = await f.session.acceptPrompt([{type: 'text', text: 'hello'}]);
+  assert.match(accepted.messageId, /^pi-user-/);
+  const initial = f.updates.map(item => item.params.update);
+  assert.deepEqual(initial.find(update => update.sessionUpdate === 'user_message'), {sessionUpdate: 'user_message', messageId: accepted.messageId, content: [{type: 'text', text: 'hello'}]});
+  assert.ok(initial.some(update => update.sessionUpdate === 'state_update' && update.state === 'running'));
+  let settled = null; accepted.completion.then(value => { settled = value; });
+  f.rpc.emit('event', {type: 'message_start', message: {id: 'assistant-1'}});
+  f.rpc.emit('event', {type: 'message_update', assistantMessageEvent: {type: 'text_delta', delta: 'hi'}});
+  f.rpc.emit('event', {type: 'tool_execution_start', toolCallId: 't1', toolName: 'bash', args: {command: 'pwd'}});
+  f.rpc.emit('event', {type: 'agent_settled', aborted: false});
+  await accepted.completion;
+  assert.equal(settled.stopReason, 'end_turn');
+  const values = f.updates.map(item => item.params.update);
+  assert.ok(values.some(update => update.sessionUpdate === 'tool_call_update' && update.toolCallId === 't1'));
+  assert.equal(values.some(update => update.sessionUpdate === 'tool_call'), false);
+  assert.ok(values.some(update => update.sessionUpdate === 'state_update' && update.state === 'idle' && update.stopReason === 'end_turn'));
+});
+
+test('maps v2 config options, commands, compaction, notices and permission requests without v1 capability flags', async t => {
+  const f = fixture(t, {session: {protocol: 'v2'}});
+  await f.session.start();
+  await f.session.emitCommands();
+  const commands = f.updates.at(-1).params.update.availableCommands;
+  assert.deepEqual(commands, [{name: 'skill:test', description: 'test skill', type: 'command'}]);
+  await f.session.setConfig('model', 'local/m2');
+  const config = f.updates.at(-1).params.update;
+  assert.equal(config.sessionUpdate, 'config_option_update');
+  assert.equal(config.configOptions[0].configId, 'model');
+  assert.equal('id' in config.configOptions[0], false);
+  f.rpc.emit('event', {type: 'compaction_start'});
+  f.rpc.emit('event', {type: 'compaction_end', result: {summary: 'Short'}});
+  f.rpc.emit('event', {type: 'extension_ui_request', id: 'n', method: 'notify', message: 'Heads up', notifyType: 'warning'});
+  f.rpc.emit('event', {type: 'extension_ui_request', id: 'c', method: 'confirm', title: 'Sure?'});
+  await tick();
+  assert.ok(f.updates.some(item => item.params.update.sessionUpdate === 'compaction_update' && item.params.update.status === 'completed'));
+  assert.ok(f.updates.some(item => item.params.update.sessionUpdate === 'notice' && item.params.update.severity === 'warning'));
+  const permission = f.requests.find(item => item.method === 'session/request_permission');
+  assert.equal(permission.params.title, 'Sure?');
+  assert.equal(permission.params.subject.type, 'tool_call');
+  assert.equal(permission.params.subject.toolCall.toolCallId, 'pi-extension-c');
+  assert.equal('toolCall' in permission.params, false);
+});
+
+test('reports v2 model errors as an idle error state and cancels pending client requests', async t => {
+  const f = fixture(t, {session: {protocol: 'v2'}});
+  await f.session.start();
+  const accepted = await f.session.acceptPrompt([{type: 'text', text: 'hello'}]);
+  f.rpc.emit('event', {type: 'message_end', message: {role: 'assistant', stopReason: 'error', errorMessage: '401 Invalid API key'}});
+  f.rpc.emit('event', {type: 'agent_settled', aborted: false});
+  const result = await accepted.completion;
+  assert.equal(result.stopReason, 'error');
+  const idle = f.updates.map(item => item.params.update).filter(update => update.sessionUpdate === 'state_update' && update.state === 'idle').at(-1);
+  assert.equal(idle.stopReason, 'error');
+  assert.match(idle.error.message, /401 Invalid API key/);
+  const g = fixture(t, {session: {protocol: 'v2'}, permissionDelayMs: 1000});
+  await g.session.start();
+  g.rpc.emit('event', {type: 'extension_ui_request', id: 'p', method: 'confirm', title: 'Pending'});
+  await tick();
+  const pending = g.requests.find(item => item.method === 'session/request_permission');
+  assert.equal(pending.options.cancellationSignal.aborted, false);
+  await g.session.cancel();
+  assert.equal(pending.options.cancellationSignal.aborted, true);
+  await tick();
+  assert.deepEqual(g.rpc.sent.at(-1), {type: 'extension_ui_response', id: 'p', cancelled: true});
+});
+
+test('emits v2 current state and reports v2 process exit or prompt failure as idle errors', async t => {
+  const f = fixture(t, {session: {protocol: 'v2'}});
+  await f.session.start();
+  await f.session.emitV2State();
+  assert.deepEqual(f.updates.at(-1).params.update, {sessionUpdate: 'state_update', state: 'idle'});
+  const accepted = await f.session.acceptPrompt([{type: 'text', text: 'hello'}]);
+  await f.session.emitV2State();
+  assert.deepEqual(f.updates.at(-1).params.update, {sessionUpdate: 'state_update', state: 'running'});
+  f.rpc.emit('exit', new Error('Pi exited'));
+  assert.equal((await accepted.completion).stopReason, 'error');
+  await tick();
+  const exited = f.updates.map(item => item.params.update).filter(update => update.sessionUpdate === 'state_update' && update.state === 'idle').at(-1);
+  assert.equal(exited.stopReason, 'error');
+  assert.match(exited.error.message, /Pi exited/);
+  const g = fixture(t, {session: {protocol: 'v2'}});
+  await g.session.start();
+  g.rpc.promptError = new Error('Pi unavailable');
+  await assert.rejects(g.session.acceptPrompt([{type: 'text', text: 'hello'}]), /Pi unavailable/);
+  const failed = g.updates.map(item => item.params.update).filter(update => update.sessionUpdate === 'state_update' && update.state === 'idle').at(-1);
+  assert.equal(failed.stopReason, 'error');
+  assert.match(failed.error.message, /Pi unavailable/);
+  assert.equal(g.session.active, false);
 });

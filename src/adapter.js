@@ -1,29 +1,12 @@
 import {agent, methods, PROTOCOL_VERSION, RequestError} from '@agentclientprotocol/sdk';
+import {agentProtocolRouter} from '@agentclientprotocol/sdk/experimental/v2';
 import {PiSession} from './session.js';
-import {PiRpcError} from './pi-rpc.js';
 import {availableCommands} from './mapping.js';
+import {requestError, assertSessionRequest} from './common.js';
+import {VERSION} from './version.js';
+import {createPiV2Agent} from './v2-adapter.js';
 
-const VERSION = '0.3.1';
-
-function requestError(error, fallback = 'Pi ACP request failed') {
-  if (error instanceof RequestError) return error;
-  const code = error?.code === 'session_not_found' ? -32002 : -32603;
-  return new RequestError(code, String(error?.message || fallback), {code: error?.code || 'pi_acp_error'});
-}
-
-function assertSessionRequest(params, {mcp = true} = {}) {
-  if (!params || typeof params !== 'object') throw new RequestError(-32602, 'Missing session parameters');
-  if (typeof params.cwd !== 'string' || !params.cwd.startsWith('/')) throw new RequestError(-32602, 'Session cwd must be an absolute path');
-  if (Array.isArray(params.additionalDirectories) && params.additionalDirectories.length) {
-    throw new RequestError(-32602, 'Pi ACP does not support additionalDirectories', {code: 'additional_directories_unsupported'});
-  }
-  if (mcp && Array.isArray(params.mcpServers) && params.mcpServers.length) {
-    throw new RequestError(-32602, 'Pi ACP does not forward ACP MCP servers; configure MCP in Pi', {code: 'mcp_unsupported'});
-  }
-  if (params.systemPrompt != null) throw new RequestError(-32602, 'Pi ACP does not accept an ACP systemPrompt', {code: 'system_prompt_unsupported'});
-}
-
-export function createPiAgent({bin, spawn, env = process.env, requestTimeoutMs = 30000, sessionFactory} = {}) {
+export function createPiAgent({bin, spawn, env = process.env, requestTimeoutMs = 30000, sessionFactory, v2SessionFactory} = {}) {
   const sessions = new Map();
   const createSession = sessionFactory || (options => new PiSession(options));
   let clientCapabilities = {};
@@ -142,11 +125,18 @@ export function createPiAgent({bin, spawn, env = process.env, requestTimeoutMs =
       catch (error) { throw requestError(error); }
     });
 
+  const v2 = createPiV2Agent({bin, spawn, env, requestTimeoutMs, sessionFactory: v2SessionFactory, version: VERSION});
+  const router = agentProtocolRouter().withV1(app).withV2(v2.app);
+
   return {
     app,
+    v2App: v2.app,
+    router,
     sessions,
+    v2Sessions: v2.sessions,
     async close() {
-      const all = [...sessions.values()]; sessions.clear();
+      const all = [...sessions.values(), ...v2.sessions.values()];
+      sessions.clear(); v2.sessions.clear();
       await Promise.allSettled(all.map(session => session.close()));
     },
   };

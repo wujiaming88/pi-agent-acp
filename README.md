@@ -2,7 +2,7 @@
 
 ACP (Agent Client Protocol) adapter for the [Pi coding agent](https://github.com/earendil-works/pi), built on Pi's native `--mode rpc` JSONL protocol.
 
-This is an independent adapter, not a wrapper around `pi-acp`. It uses the same ACP v1 SDK as the DSH remote-ssh Host (`@agentclientprotocol/sdk@2.16.1`), is verified against Pi **1.12.0**, and targets Pi **1.6.1+** with fallbacks when a newer RPC capability is unavailable.
+This is an independent adapter, not a wrapper around `pi-acp`. It uses `@agentclientprotocol/sdk@2.16.1` and speaks **ACP v1** (default) and the **ACP v2 preview** on the same stdio endpoint; the SDK protocol router selects the version the client negotiates. It is verified against Pi **1.12.0**, and targets Pi **1.6.1+** with fallbacks when a newer RPC capability is unavailable.
 
 ## Features
 
@@ -20,6 +20,16 @@ This is an independent adapter, not a wrapper around `pi-acp`. It uses the same 
 - Pi compaction events mapped to ACP `compaction_update` when the client advertises `session.compaction`
 - Pi `length` stop reason mapped to ACP `max_tokens`
 - Session persistence through Pi's own session files
+
+### ACP v2 preview
+
+- `initialize` with `protocolVersion: 2`, `info`, `capabilities` and `session.prompt.image` / `session.title`
+- `session/new`, `session/list`, `session/resume`, `session/close`, `session/prompt`, `session/cancel`
+- Immediate `session/prompt` acceptance with `messageId`, `user_message` echo, and `state_update` (`running` / `idle`)
+- ACP v2 message, thought, tool-call, config, title, usage, compaction and notice updates
+- ACP v2 permission requests (`title` + `subject.tool_call`) and form elicitation
+- Prompt `idempotencyKey` handling for the active session
+- `session/resume` without replay returns the current `state_update` before the response
 
 ## Install
 
@@ -42,6 +52,7 @@ It is an ACP stdio server. Point an ACP client at the `pi-agent-acp` executable;
 - `PI_ACP_SESSION_DIR` — optional `--session-dir`
 - `PI_ACP_NO_EXTENSIONS=1` — start Pi with `--no-extensions`
 - `PI_ACP_REQUEST_TIMEOUT_MS` — per RPC request timeout, default 30000
+- `PI_CODING_AGENT_DIR` — Pi agent directory used to find `sessions/` for ACP v2 `session/list` (default `~/.pi/agent`)
 
 ## Boundaries
 
@@ -49,6 +60,7 @@ It is an ACP stdio server. Point an ACP client at the `pi-agent-acp` executable;
 - ACP MCP servers and `additionalDirectories` are rejected rather than silently ignored. Configure MCP in Pi itself.
 - `systemPrompt` is rejected; configure Pi's prompt files instead.
 - ACP `session/load` reattaches Pi's session file but does not replay its transcript into the ACP client.
+- ACP v2 is in Preview and its wire protocol can change. `session/load` and `session/fork` are v1-only. In v2, `session/resume` with `replayFrom` is rejected with `-32602` rather than silently ignoring replay; `session/list` reads Pi's session files, returns matching sessions without pagination, and does not advertise `session/delete`, `session/options`, MCP, `additionalDirectories` or `systemPrompt`. Initial `configOptions` on `session/new` are rejected because `session.options` is not advertised. Resume without replay synchronizes current state only, and prompt idempotency keys are retained for the active session.
 - Embedded binary resources are rejected; images and path/resource links are supported.
 - Pi extension `input`/`editor` require a client that advertises ACP form elicitation; otherwise they are declined. `notify` requires the client's `session.notices` capability. Fire-and-forget methods without an ACP equivalent (`setStatus`, `setWidget`, `set_editor_text`) are ignored. Compaction updates require `session.compaction`.
 
@@ -59,10 +71,11 @@ npm test
 npm run coverage
 ```
 
-The unit suite uses fake Pi RPC processes and an in-process ACP client. `npm run e2e` is a real Pi/model test and spends tokens; run it on a machine with Pi configured. The E2E also expects the `pi-acp-e2e` extension fixture in the active Pi agent directory (see [e2e/README.md](e2e/README.md)).
+The unit suite uses fake Pi RPC processes and in-process ACP v1/v2 clients. `npm run e2e` and `npm run e2e:v2` are real Pi/model tests and spend tokens; run them on a machine with Pi configured. The v1 E2E also expects the `pi-acp-e2e` extension fixture in the active Pi agent directory (see [e2e/README.md](e2e/README.md)).
 
 ```bash
 PI_E2E_CWD=/path/to/workspace npm run e2e
+PI_E2E_CWD=/path/to/workspace npm run e2e:v2
 ```
 
-The E2E covers real text streaming, a real bash tool call, native steering during a running turn, thinking-level discovery/change, session title, extension UI input/editor/notify, compaction, fork, `session/load`, and clean process shutdown.
+The v1 E2E covers real text streaming, a real bash tool call, native steering during a running turn, thinking-level discovery/change, session title, extension UI input/editor/notify, compaction, fork, `session/load`, and clean process shutdown. The v2 E2E covers v2 initialization, session setup, title, config change, prompt acceptance, text/tool updates, session listing, close/resume without replay, and clean shutdown.

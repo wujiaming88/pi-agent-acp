@@ -1,6 +1,7 @@
 import {methods} from '@agentclientprotocol/sdk';
 import {PiRpcClient, PiRpcError} from './pi-rpc.js';
 import {availableCommands, messageIdOf, promptPayload, toolCall, toolUpdate, turnTokenCount, usageUpdate} from './mapping.js';
+import {toV2Update} from './v2-mapping.js';
 
 export const THINKING_LEVELS = ['off', 'minimal', 'low', 'medium', 'high', 'xhigh'];
 const DIALOG_METHODS = new Set(['select', 'confirm', 'input', 'editor']);
@@ -21,7 +22,7 @@ function modelValue(model) {
  * adapter only translates ACP prompts/updates and keeps no second transcript.
  */
 export class PiSession {
-  constructor({client, cwd, sessionId = null, forkSessionId = null, bin, spawn, env, requestTimeoutMs = 30000, rpcFactory = null, clientCapabilities = {}}) {
+  constructor({client, cwd, sessionId = null, forkSessionId = null, bin, spawn, env, requestTimeoutMs = 30000, rpcFactory = null, clientCapabilities = {}, protocol = 'v1'}) {
     if (!client) throw new Error('ACP client context is required');
     if (typeof cwd !== 'string' || !cwd.startsWith('/')) throw new PiRpcError('Session cwd must be absolute', {code: 'bad_cwd'});
     this.client = client;
@@ -34,6 +35,7 @@ export class PiSession {
     this.requestTimeoutMs = requestTimeoutMs;
     this.rpcFactory = rpcFactory;
     this.clientCapabilities = clientCapabilities && typeof clientCapabilities === 'object' ? clientCapabilities : {};
+    this.protocol = protocol === 'v2' ? 'v2' : 'v1';
     this.rpc = null;
     this.state = null;
     this.models = [];
@@ -54,6 +56,8 @@ export class PiSession {
     this.turnStopReason = null;
     this.compactionSeq = 0;
     this.activeCompactionId = null;
+    this.userSeq = 0;
+    this.clientRequests = new Set();
     this.closed = false;
   }
 
@@ -93,6 +97,11 @@ export class PiSession {
     await this.#announceTitle(this.title);
   }
 
+  async emitV2State() {
+    if (this.protocol !== 'v2' || this.closed) return;
+    await this.#notify({sessionUpdate: 'state_update', state: this.active ? 'running' : 'idle'});
+  }
+
   async #announceTitle(title) {
     if (typeof title !== 'string' || !title) return;
     if (this.title === title && this.titleAnnounced) return;
@@ -117,7 +126,8 @@ export class PiSession {
 
   #notify(update) {
     if (this.closed) return Promise.resolve();
-    this.emitChain = this.emitChain.then(() => this.client.notify('session/update', {sessionId: this.id, update})).catch(() => {});
+    const outgoing = this.protocol === 'v2' ? toV2Update(update) : update;
+    this.emitChain = this.emitChain.then(() => this.client.notify('session/update', {sessionId: this.id, update: outgoing})).catch(() => {});
     return this.emitChain;
   }
 
@@ -194,9 +204,10 @@ export class PiSession {
         return;
       }
       if (method === 'confirm') {
-        const response = await this.client.request('session/request_permission', {
-          sessionId: this.id,
-          toolCall: {toolCallId: `pi-extension-${id}`, title: event.title || 'Pi extension confirmation', status: 'pending'},
+        const title = event.title || 'Pi extension confirmation';
+        const response = await this.#requestPermission({
+          title,
+          toolCall: {toolCallId: `pi-extension-${id}`, title, status: 'pending'},
           options: [
             {optionId: 'yes', name: 'Allow', kind: 'allow_once'},
             {optionId: 'no', name: 'Reject', kind: 'reject_once'},
@@ -208,9 +219,10 @@ export class PiSession {
       }
       if (method === 'select' && Array.isArray(event.options)) {
         const options = event.options.map((name, index) => ({optionId: String(index), name: String(name), kind: 'allow_once'}));
-        const response = await this.client.request('session/request_permission', {
-          sessionId: this.id,
-          toolCall: {toolCallId: `pi-extension-${id}`, title: event.title || 'Pi extension selection', status: 'pending'},
+        const title = event.title || 'Pi extension selection';
+        const response = await this.#requestPermission({
+          title,
+          toolCall: {toolCallId: `pi-extension-${id}`, title, status: 'pending'},
           options,
         });
         const selected = response?.outcome?.outcome === 'selected' ? options[Number(response.outcome.optionId)] : null;
@@ -229,9 +241,29 @@ export class PiSession {
     } catch { try { await this.rpc.send({type: 'extension_ui_response', id, cancelled: true}); } catch {} }
   }
 
+  #requestOptions(controller) {
+    return this.protocol === 'v2' ? {cancellationSignal: controller.signal, stopWaitingOnCancel: true} : undefined;
+  }
+
+  async #requestPermission({title, toolCall, options}) {
+    const controller = new AbortController();
+    this.clientRequests.add(controller);
+    try {
+      const params = this.protocol === 'v2'
+        ? {sessionId: this.id, title, subject: {type: 'tool_call', toolCall}, options}
+        : {sessionId: this.id, toolCall, options};
+      return await this.client.request('session/request_permission', params, this.#requestOptions(controller));
+    } finally { this.clientRequests.delete(controller); }
+  }
+
+  #cancelClientRequests() {
+    for (const controller of this.clientRequests) controller.abort();
+    this.clientRequests.clear();
+  }
+
   #elicitationSupported() { return !!this.clientCapabilities?.elicitation?.form; }
-  #compactionSupported() { return !!this.clientCapabilities?.session?.compaction; }
-  #noticesSupported() { return !!this.clientCapabilities?.session?.notices; }
+  #compactionSupported() { return this.protocol === 'v2' || !!this.clientCapabilities?.session?.compaction; }
+  #noticesSupported() { return this.protocol === 'v2' || !!this.clientCapabilities?.session?.notices; }
 
   async #askText(event, method) {
     if (!this.#elicitationSupported()) return undefined;
@@ -239,6 +271,8 @@ export class PiSession {
     const property = {type: 'string', title};
     if (method === 'input' && typeof event.placeholder === 'string' && event.placeholder) property.description = event.placeholder;
     if (method === 'editor' && typeof event.prefill === 'string' && event.prefill) property.default = event.prefill;
+    const controller = new AbortController();
+    this.clientRequests.add(controller);
     let response;
     try {
       response = await this.client.request(methods.client.elicitation.create, {
@@ -246,8 +280,8 @@ export class PiSession {
         mode: 'form',
         message: title,
         requestedSchema: {type: 'object', properties: {value: property}, required: ['value']},
-      });
-    } catch { return undefined; }
+      }, this.#requestOptions(controller));
+    } catch { return undefined; } finally { this.clientRequests.delete(controller); }
     if (response?.action !== 'accept') return undefined;
     return typeof response.content?.value === 'string' ? response.content.value : '';
   }
@@ -289,28 +323,44 @@ export class PiSession {
     } catch {}
     this.turnStartStats = null;
     await this.emitChain;
-    if (!aborted && this.turnError) {
-      const error = new PiRpcError(this.turnError, {code: 'pi_model_error'});
+    const errorMessage = !aborted && this.turnError ? this.turnError : null;
+    const stopReason = aborted || this.turnStopReason === 'aborted' ? 'cancelled'
+      : this.turnStopReason === 'length' ? 'max_tokens'
+      : errorMessage ? 'error' : 'end_turn';
+    this.turnStopReason = null;
+    if (this.protocol === 'v2') {
       this.turnError = null;
-      current?.reject(error);
+      const state = {sessionUpdate: 'state_update', state: 'idle', stopReason};
+      if (errorMessage) state.error = {code: -32603, message: errorMessage};
+      await this.#notify(state);
+      await this.emitChain;
+      current?.resolve({stopReason, ...(meta ? {_meta: meta} : {})});
+      return;
+    }
+    if (errorMessage) {
+      this.turnError = null;
+      current?.reject(new PiRpcError(errorMessage, {code: 'pi_model_error'}));
       return;
     }
     this.turnError = null;
-    const stopReason = aborted || this.turnStopReason === 'aborted' ? 'cancelled'
-      : this.turnStopReason === 'length' ? 'max_tokens' : 'end_turn';
-    this.turnStopReason = null;
     current?.resolve({stopReason, ...(meta ? {_meta: meta} : {})});
   }
 
   #exit(error) {
-    if (this.current) {
-      const current = this.current;
-      this.current = null; this.active = false;
-      current.reject(error);
+    if (!this.current) return;
+    const current = this.current;
+    this.current = null; this.active = false; this.turnId = null;
+    if (this.protocol === 'v2') {
+      this.turnError = null; this.turnStopReason = null;
+      const message = String(error?.message || error || 'Pi process exited');
+      void this.#notify({sessionUpdate: 'state_update', state: 'idle', stopReason: 'error', error: {code: -32603, message}});
+      current.resolve({stopReason: 'error'});
+      return;
     }
+    current.reject(error);
   }
 
-  async prompt(blocks) {
+  async #startTurn(blocks) {
     if (this.closed) throw new PiRpcError('Session is closed', {code: 'session_closed'});
     if (this.active) throw new PiRpcError('A Pi turn is already running; use steering or wait for completion', {code: 'session_busy'});
     const payload = promptPayload(blocks);
@@ -320,20 +370,38 @@ export class PiSession {
     this.messageSeq = 0;
     this.messageId = null;
     this.turnStopReason = null;
+    this.turnError = null;
+    const userMessageId = `pi-user-${this.turnSeq}`;
     const current = deferred();
     this.current = current;
+    if (this.protocol === 'v2') {
+      await this.#notify({sessionUpdate: 'user_message', messageId: userMessageId, content: blocks});
+      await this.#notify({sessionUpdate: 'state_update', state: 'running'});
+    }
     try {
       try { this.turnStartStats = await this.rpc.getSessionStats(); } catch { this.turnStartStats = null; }
       const result = await this.rpc.prompt(payload.message || '[Image]', {images: payload.images});
       if (result?.disposition === 'handled') {
         this.active = false; this.current = null; this.turnId = null; this.turnStartStats = null; this.turnError = null; this.turnStopReason = null;
-        return {stopReason: 'end_turn'};
+        if (this.protocol === 'v2') { await this.#notify({sessionUpdate: 'state_update', state: 'idle', stopReason: 'end_turn'}); await this.emitChain; }
+        return {messageId: userMessageId, completion: Promise.resolve({stopReason: 'end_turn'})};
       }
-      return await current.promise;
+      return {messageId: userMessageId, completion: current.promise};
     } catch (error) {
-      if (this.current === current) { this.current = null; this.active = false; this.turnId = null; }
+      if (this.current === current) { this.current = null; this.active = false; this.turnId = null; this.turnStartStats = null; }
+      if (this.protocol === 'v2') {
+        await this.#notify({sessionUpdate: 'state_update', state: 'idle', stopReason: 'error', error: {code: -32603, message: String(error?.message || error)}});
+        await this.emitChain;
+      }
       throw error;
     }
+  }
+
+  async acceptPrompt(blocks) { return await this.#startTurn(blocks); }
+
+  async prompt(blocks) {
+    const {completion} = await this.#startTurn(blocks);
+    return await completion;
   }
 
   async steer(blocks) {
@@ -344,6 +412,7 @@ export class PiSession {
   }
 
   async cancel() {
+    if (this.protocol === 'v2') this.#cancelClientRequests();
     if (!this.active || this.closed) return;
     try { await this.rpc.abort(); } catch {}
   }
@@ -393,6 +462,7 @@ export class PiSession {
   async close() {
     if (this.closed) return;
     this.closed = true;
+    if (this.protocol === 'v2') this.#cancelClientRequests();
     if (this.current) {
       const current = this.current;
       this.current = null; this.active = false;

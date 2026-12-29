@@ -26,13 +26,13 @@ function inputStream() {
 
 const pi = createPiAgent({bin: process.env.PI_ACP_PI_BIN || 'pi',
   requestTimeoutMs: Number(process.env.PI_ACP_REQUEST_TIMEOUT_MS) > 0 ? Number(process.env.PI_ACP_REQUEST_TIMEOUT_MS) : 30000});
-const connection = pi.app.connect(ndJsonStream(outputStream(), inputStream()));
+const connection = pi.router.connect(ndJsonStream(outputStream(), inputStream()));
 let stopping = false;
 async function stop() {
   if (stopping) return;
   stopping = true;
   try { await pi.close(); } catch {}
-  try { connection.close(); } catch {}
+  try { connection.close?.(); } catch {}
   try { process.stdin.destroy(); } catch {}
   process.exitCode = 0;
   setTimeout(() => process.exit(0), 50).unref();
