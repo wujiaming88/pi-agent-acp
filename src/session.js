@@ -1,6 +1,6 @@
 import {methods} from '@agentclientprotocol/sdk';
 import {PiRpcClient, PiRpcError} from './pi-rpc.js';
-import {availableCommands, messageIdOf, promptPayload, toolCall, toolUpdate, turnTokenCount, usageUpdate} from './mapping.js';
+import {availableCommands, messageIdOf, promptPayload, toolCall, toolContent, toolUpdate, turnTokenCount, usageUpdate} from './mapping.js';
 import {toV2Update} from './v2-mapping.js';
 
 export const THINKING_LEVELS = ['off', 'minimal', 'low', 'medium', 'high', 'xhigh'];
@@ -22,13 +22,15 @@ function modelValue(model) {
  * adapter only translates ACP prompts/updates and keeps no second transcript.
  */
 export class PiSession {
-  constructor({client, cwd, sessionId = null, forkSessionId = null, bin, spawn, env, requestTimeoutMs = 30000, rpcFactory = null, clientCapabilities = {}, protocol = 'v1'}) {
+  constructor({client, cwd, sessionId = null, forkSessionId = null, noSession = false, systemPrompt = null, bin, spawn, env, requestTimeoutMs = 30000, rpcFactory = null, clientCapabilities = {}, protocol = 'v1'}) {
     if (!client) throw new Error('ACP client context is required');
     if (typeof cwd !== 'string' || !cwd.startsWith('/')) throw new PiRpcError('Session cwd must be absolute', {code: 'bad_cwd'});
     this.client = client;
     this.cwd = cwd;
     this.requestedId = sessionId;
     this.forkSessionId = forkSessionId;
+    this.noSession = noSession === true;
+    this.systemPrompt = systemPrompt;
     this.bin = bin;
     this.spawn = spawn;
     this.env = env;
@@ -58,14 +60,19 @@ export class PiSession {
     this.activeCompactionId = null;
     this.userSeq = 0;
     this.clientRequests = new Set();
+    this.pendingUserActions = 0;
+    this.toolPartialText = new Map();
     this.closed = false;
   }
 
   async start() {
     const args = [];
-    if (this.forkSessionId) args.push('--fork', this.forkSessionId);
+    if (this.noSession) args.push('--no-session');
+    else if (this.forkSessionId) args.push('--fork', this.forkSessionId);
     else if (this.requestedId) args.push('--session', this.requestedId);
-    if (this.env?.PI_ACP_SESSION_DIR) args.push('--session-dir', this.env.PI_ACP_SESSION_DIR);
+    if (this.systemPrompt?.mode === 'append') args.push('--append-system-prompt', this.systemPrompt.text);
+    else if (this.systemPrompt?.mode === 'override') args.push('--system-prompt', this.systemPrompt.text);
+    if (!this.noSession && this.env?.PI_ACP_SESSION_DIR) args.push('--session-dir', this.env.PI_ACP_SESSION_DIR);
     if (this.env?.PI_ACP_NO_EXTENSIONS === '1') args.push('--no-extensions');
     this.rpc = this.rpcFactory ? this.rpcFactory({bin: this.bin, args, cwd: this.cwd, env: this.env, spawn: this.spawn, requestTimeoutMs: this.requestTimeoutMs})
       : new PiRpcClient({bin: this.bin, args, cwd: this.cwd, env: this.env, spawn: this.spawn, requestTimeoutMs: this.requestTimeoutMs});
@@ -79,6 +86,7 @@ export class PiSession {
         {code: this.forkSessionId || this.requestedId ? 'session_not_found' : 'pi_initialize_failed', cause: error});
     }
     this.id = this.state?.sessionId || this.requestedId;
+    if (!this.id && this.noSession) this.id = 'pi-preview';
     if (!this.id) throw new PiRpcError('Pi did not return a session id', {code: 'pi_protocol_error'});
     try { this.models = await this.rpc.getAvailableModels(); } catch { this.models = this.state?.model ? [this.state.model] : []; }
     try { this.commands = await this.rpc.getCommands(); } catch { this.commands = []; }
@@ -149,12 +157,15 @@ export class PiSession {
         break;
       }
       case 'tool_execution_start':
+        this.toolPartialText.set(String(event.toolCallId), '');
         await this.#notify(toolCall(event, this.cwd));
         break;
       case 'tool_execution_update':
-        await this.#notify(toolUpdate(event, this.cwd));
+        if (this.protocol === 'v2') await this.#toolUpdateV2(event);
+        else await this.#notify(toolUpdate(event, this.cwd));
         break;
       case 'tool_execution_end':
+        this.toolPartialText.delete(String(event.toolCallId));
         await this.#notify(toolUpdate(event, this.cwd));
         break;
       case 'session_info_changed':
@@ -204,41 +215,83 @@ export class PiSession {
         return;
       }
       if (method === 'confirm') {
-        const title = event.title || 'Pi extension confirmation';
-        const response = await this.#requestPermission({
-          title,
-          toolCall: {toolCallId: `pi-extension-${id}`, title, status: 'pending'},
-          options: [
-            {optionId: 'yes', name: 'Allow', kind: 'allow_once'},
-            {optionId: 'no', name: 'Reject', kind: 'reject_once'},
-          ],
+        return await this.#withUserAction(async () => {
+          const title = event.title || 'Pi extension confirmation';
+          const response = await this.#requestPermission({
+            title,
+            toolCall: {toolCallId: `pi-extension-${id}`, title, status: 'pending'},
+            options: [
+              {optionId: 'yes', name: 'Allow', kind: 'allow_once'},
+              {optionId: 'no', name: 'Reject', kind: 'reject_once'},
+            ],
+          });
+          const confirmed = response?.outcome?.outcome === 'selected' && response.outcome.optionId === 'yes';
+          await this.rpc.send({type: 'extension_ui_response', id, confirmed});
         });
-        const confirmed = response?.outcome?.outcome === 'selected' && response.outcome.optionId === 'yes';
-        await this.rpc.send({type: 'extension_ui_response', id, confirmed});
-        return;
       }
       if (method === 'select' && Array.isArray(event.options)) {
-        const options = event.options.map((name, index) => ({optionId: String(index), name: String(name), kind: 'allow_once'}));
-        const title = event.title || 'Pi extension selection';
-        const response = await this.#requestPermission({
-          title,
-          toolCall: {toolCallId: `pi-extension-${id}`, title, status: 'pending'},
-          options,
+        return await this.#withUserAction(async () => {
+          const options = event.options.map((name, index) => ({optionId: String(index), name: String(name), kind: 'allow_once'}));
+          const title = event.title || 'Pi extension selection';
+          const response = await this.#requestPermission({
+            title,
+            toolCall: {toolCallId: `pi-extension-${id}`, title, status: 'pending'},
+            options,
+          });
+          const selected = response?.outcome?.outcome === 'selected' ? options[Number(response.outcome.optionId)] : null;
+          await this.rpc.send({type: 'extension_ui_response', id, ...(selected ? {value: selected.name} : {cancelled: true})});
         });
-        const selected = response?.outcome?.outcome === 'selected' ? options[Number(response.outcome.optionId)] : null;
-        await this.rpc.send({type: 'extension_ui_response', id, ...(selected ? {value: selected.name} : {cancelled: true})});
-        return;
       }
       if (method === 'input' || method === 'editor') {
-        const value = await this.#askText(event, method);
-        await this.rpc.send({type: 'extension_ui_response', id, ...(value === undefined ? {cancelled: true} : {value})});
-        return;
+        if (!this.#elicitationSupported()) {
+          await this.rpc.send({type: 'extension_ui_response', id, cancelled: true});
+          return;
+        }
+        return await this.#withUserAction(async () => {
+          const value = await this.#askText(event, method);
+          await this.rpc.send({type: 'extension_ui_response', id, ...(value === undefined ? {cancelled: true} : {value})});
+        });
       }
       // Only dialog methods expect a response. Fire-and-forget extension UI
       // (setStatus, setWidget, set_editor_text, ...) has no ACP equivalent and
       // must not be answered.
       if (DIALOG_METHODS.has(method)) await this.rpc.send({type: 'extension_ui_response', id, cancelled: true});
     } catch { try { await this.rpc.send({type: 'extension_ui_response', id, cancelled: true}); } catch {} }
+  }
+
+  async #withUserAction(work) {
+    this.pendingUserActions++;
+    if (this.protocol === 'v2' && this.pendingUserActions === 1 && this.active) {
+      await this.#notify({sessionUpdate: 'state_update', state: 'requires_action'});
+    }
+    try { return await work(); }
+    finally {
+      this.pendingUserActions = Math.max(0, this.pendingUserActions - 1);
+      if (this.protocol === 'v2' && this.pendingUserActions === 0 && this.active) {
+        await this.#notify({sessionUpdate: 'state_update', state: 'running'});
+      }
+    }
+  }
+
+  async #toolUpdateV2(event) {
+    const id = String(event.toolCallId);
+    const content = toolContent(event.partialResult);
+    if (!content.length || !content.every(block => block.content?.type === 'text')) {
+      await this.#notify(toolUpdate(event, this.cwd));
+      return;
+    }
+    const text = content.map(block => block.content?.type === 'text' ? block.content.text : '').join('');
+    const previous = this.toolPartialText.get(id) ?? '';
+    if (text && text.startsWith(previous)) {
+      this.toolPartialText.set(id, text);
+      const delta = text.slice(previous.length);
+      if (delta) {
+        await this.#notify({sessionUpdate: 'tool_call_content_chunk', toolCallId: id, content: {type: 'content', content: {type: 'text', text: delta}}});
+        return;
+      }
+    }
+    if (text) this.toolPartialText.set(id, text);
+    await this.#notify(toolUpdate(event, this.cwd));
   }
 
   #requestOptions(controller) {
@@ -429,7 +482,7 @@ export class PiSession {
     ];
   }
 
-  async setConfig(configId, value) {
+  async setConfig(configId, value, {notify = true} = {}) {
     if (configId === 'model') {
       const found = this.models.find(model => modelValue(model) === value);
       if (!found) throw new PiRpcError(`Unknown Pi model: ${value}`, {code: 'bad_config'});
@@ -444,7 +497,7 @@ export class PiSession {
       this.state.thinkingLevel = level;
     } else throw new PiRpcError(`Unknown config option: ${configId}`, {code: 'bad_config'});
     const options = this.configOptions();
-    await this.#notify({sessionUpdate: 'config_option_update', configOptions: options});
+    if (notify) await this.#notify({sessionUpdate: 'config_option_update', configOptions: options});
     return options;
   }
 

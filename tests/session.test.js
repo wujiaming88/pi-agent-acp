@@ -385,3 +385,76 @@ test('emits v2 current state and reports v2 process exit or prompt failure as id
   assert.match(failed.error.message, /Pi unavailable/);
   assert.equal(g.session.active, false);
 });
+
+test('starts a no-session preview and forwards append or override system prompts', async t => {
+  const preview = fixture(t, {session: {noSession: true}, state: {sessionFile: null, model: {id: 'm1', provider: 'local'}}});
+  await preview.session.start();
+  assert.equal(preview.session.id, 'pi-preview');
+  assert.deepEqual(preview.args(), ['--no-session']);
+
+  const append = fixture(t, {session: {systemPrompt: {mode: 'append', text: 'Extra rules'}}});
+  await append.session.start();
+  assert.deepEqual(append.args(), ['--append-system-prompt', 'Extra rules']);
+
+  const override = fixture(t, {session: {systemPrompt: {mode: 'override', text: 'Only these rules'}}});
+  await override.session.start();
+  assert.deepEqual(override.args(), ['--system-prompt', 'Only these rules']);
+});
+
+test('applies initial config without emitting config_option_update', async t => {
+  const f = fixture(t);
+  await f.session.start();
+  const before = f.updates.length;
+  const options = await f.session.setConfig('model', 'local/m2', {notify: false});
+  assert.equal(f.rpc.set.modelId, 'm2');
+  assert.equal(options.find(option => option.id === 'model').currentValue, 'local/m2');
+  assert.equal(f.updates.length, before);
+});
+
+test('maps v2 tool updates to content chunks when partial text appends, and full updates otherwise', async t => {
+  const f = fixture(t, {session: {protocol: 'v2'}});
+  await f.session.start();
+  const accepted = await f.session.acceptPrompt([{type: 'text', text: 'hello'}]);
+  f.rpc.emit('event', {type: 'tool_execution_start', toolCallId: 't1', toolName: 'bash', args: {command: 'echo'}});
+  f.rpc.emit('event', {type: 'tool_execution_update', toolCallId: 't1', toolName: 'bash', partialResult: {content: [{type: 'text', text: 'a'}]}});
+  f.rpc.emit('event', {type: 'tool_execution_update', toolCallId: 't1', toolName: 'bash', partialResult: {content: [{type: 'text', text: 'ab'}]}});
+  f.rpc.emit('event', {type: 'tool_execution_update', toolCallId: 't1', toolName: 'bash', partialResult: {content: [{type: 'text', text: 'replacement'}]}});
+  f.rpc.emit('event', {type: 'tool_execution_update', toolCallId: 't1', toolName: 'bash', partialResult: {content: [{type: 'image', data: 'aGVsbG8=', mimeType: 'image/png'}]}});
+  f.rpc.emit('event', {type: 'tool_execution_end', toolCallId: 't1', toolName: 'bash', result: {content: [{type: 'text', text: 'done'}]}, isError: false});
+  f.rpc.emit('event', {type: 'agent_settled', aborted: false});
+  await accepted.completion;
+  await tick();
+  const values = f.updates.map(item => item.params.update);
+  const chunks = values.filter(update => update.sessionUpdate === 'tool_call_content_chunk');
+  assert.deepEqual(chunks.map(update => update.content.content.text), ['a', 'b']);
+  assert.ok(chunks.every(update => update.toolCallId === 't1'));
+  const full = values.filter(update => update.sessionUpdate === 'tool_call_update' && update.toolCallId === 't1');
+  assert.ok(full.some(update => update.status === 'in_progress' && update.content?.[0]?.content?.text === 'replacement'));
+  assert.ok(full.some(update => update.status === 'in_progress' && update.content?.[0]?.content?.type === 'image'));
+  assert.ok(full.some(update => update.status === 'completed' && update.content?.[0]?.content?.text === 'done'));
+});
+
+test('emits requires_action while an extension confirmation is pending and running after it resolves', async t => {
+  const f = fixture(t, {session: {protocol: 'v2'}, clientCapabilities: {elicitation: {form: {}}}, permissionDelayMs: 30});
+  await f.session.start();
+  const accepted = await f.session.acceptPrompt([{type: 'text', text: 'hello'}]);
+  f.rpc.emit('event', {type: 'extension_ui_request', id: 'c', method: 'confirm', title: 'Sure?'});
+  await tick();
+  const states = () => f.updates.map(item => item.params.update).filter(update => update.sessionUpdate === 'state_update').map(update => update.state);
+  assert.ok(states().includes('requires_action'));
+  await new Promise(resolve => setTimeout(resolve, 70));
+  assert.equal(states().at(-1), 'running');
+  f.rpc.emit('event', {type: 'agent_settled', aborted: false});
+  await accepted.completion;
+  assert.equal(states().at(-1), 'idle');
+});
+
+test('accepts embedded text resources in prompts', async t => {
+  const f = fixture(t);
+  await f.session.start();
+  const prompt = f.session.prompt([{type: 'resource', resource: {uri: 'file:///tmp/note.txt', text: 'embedded body'}}]);
+  await tick();
+  assert.match(f.rpc.prompts[0].message, /\[Embedded resource: file:\/\/\/tmp\/note\.txt\]\nembedded body/);
+  f.rpc.emit('event', {type: 'agent_settled', aborted: false});
+  assert.equal((await prompt).stopReason, 'end_turn');
+});

@@ -1,5 +1,5 @@
 import {createReadStream} from 'node:fs';
-import {readdir, stat} from 'node:fs/promises';
+import {readdir, stat, unlink} from 'node:fs/promises';
 import {homedir} from 'node:os';
 import {join} from 'node:path';
 import {createInterface} from 'node:readline';
@@ -7,10 +7,13 @@ import {PiRpcError} from './pi-rpc.js';
 
 const cache = new Map();
 
+export function piAgentDir(env = process.env) {
+  return env?.PI_CODING_AGENT_DIR || join(homedir(), '.pi', 'agent');
+}
+
 export function piSessionRoot(env = process.env) {
   if (env?.PI_ACP_SESSION_DIR) return env.PI_ACP_SESSION_DIR;
-  const agentDir = env?.PI_CODING_AGENT_DIR || join(homedir(), '.pi', 'agent');
-  return join(agentDir, 'sessions');
+  return join(piAgentDir(env), 'sessions');
 }
 
 async function walk(dir, files = []) {
@@ -75,4 +78,17 @@ export async function listPiSessions({cwd, cursor, env = process.env} = {}) {
   }
   sessions.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt) || a.sessionId.localeCompare(b.sessionId));
   return {sessions};
+}
+
+export async function deletePiSession(sessionId, env = process.env) {
+  if (typeof sessionId !== 'string' || !sessionId) throw new PiRpcError('sessionId is required', {code: 'bad_session_id'});
+  for (const file of await walk(piSessionRoot(env))) {
+    let info;
+    try { info = await stat(file); } catch { continue; }
+    const value = await readSession(file, info);
+    if (value?.sessionId !== sessionId) continue;
+    cache.delete(file);
+    try { await unlink(file); return true; } catch { return false; }
+  }
+  return false;
 }

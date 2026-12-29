@@ -38,14 +38,17 @@ The compaction step needs the short E2E conversation to be compactable, so the t
 
 `real-pi-v2.js` launches the same adapter with the ACP v2 preview client from `@agentclientprotocol/sdk/experimental/v2`. It requires a configured Pi and spends model tokens, but does not need the `pi-acp-e2e` extension fixture or the compaction settings. It verifies:
 
-1. v2 `initialize` (`protocolVersion: 2`, `info`, `capabilities`)
-2. `session/new` with v2 `configOptions` and `availableCommands`
-3. `session/set_title` and a thinking-level `session/set_config_option`
-4. immediate `session/prompt` acceptance with `messageId`, `user_message`, text streaming and idle `state_update`
-5. a real `bash` tool call reported as `tool_call_update`
-6. `session/list` with the cwd filter
-7. `session/close` + `session/resume` without replay, including the current `state_update`
-8. clean adapter shutdown
+1. v2 `initialize` (`protocolVersion: 2`, `info`, `capabilities`, including `options`, `delete`, `systemPrompt` and `embeddedContext`)
+2. `session/options` preview before any session exists
+3. `session/new` with initial `configOptions`, an appended `systemPrompt`, v2 `configOptions` and `availableCommands`
+4. `session/set_title` and a thinking-level `session/set_config_option`
+5. immediate `session/prompt` acceptance with `messageId`, `user_message`, text streaming and idle `state_update`
+6. a real prompt using the appended system prompt and a real prompt carrying an embedded text resource
+7. a real `bash` tool call reported as `tool_call_update` (the script reports any `tool_call_content_chunk` count)
+8. `session/list` with the cwd filter
+9. `session/close` + `session/resume` without replay, including the current `state_update`
+10. `session/delete` followed by `session/list` confirming the session is gone
+11. clean adapter shutdown
 
 ```bash
 tmp=$(mktemp -d)
