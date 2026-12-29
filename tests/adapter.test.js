@@ -1,16 +1,19 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import {readFileSync} from 'node:fs';
 import {client, methods, ndJsonStream} from '@agentclientprotocol/sdk';
 import {createPiAgent} from '../src/adapter.js';
 
 class FakeSession {
-  constructor(opts) { this.opts = opts; this.forkSessionId = opts.forkSessionId; this.id = opts.forkSessionId ? 'pi-forked' : opts.sessionId || 'pi-session'; this.state = {sessionFile: '/tmp/pi.jsonl'}; this.commands = [{name: 'skill:test', description: 'test'}]; this.closed = 0; }
+  constructor(opts) { this.opts = opts; this.clientCapabilities = opts.clientCapabilities; this.forkSessionId = opts.forkSessionId; this.id = opts.forkSessionId ? 'pi-forked' : opts.sessionId || 'pi-session'; this.state = {sessionFile: '/tmp/pi.jsonl'}; this.commands = [{name: 'skill:test', description: 'test'}]; this.closed = 0; }
   async start() { if (this.opts.startError) throw this.opts.startError; }
   configOptions() { return [{id: 'model', name: 'Model', category: 'model', type: 'select', currentValue: 'local/m', options: [{value: 'local/m', name: 'm'}]}]; }
   async prompt(blocks) { this.promptBlocks = blocks; return {stopReason: 'end_turn'}; }
   async steer(blocks) { this.steerBlocks = blocks; return {outcome: 'injected'}; }
   async setConfig(id, value) { this.config = {id, value}; return this.configOptions(); }
   async emitCommands() { this.commandsEmitted = true; }
+  async emitTitle() { this.titleEmitted = true; }
+  async setTitle(title) { this.title = String(title).trim(); return this.title; }
   async cancel() { this.cancelled = true; }
   async close() { this.closed++; }
 }
@@ -31,7 +34,7 @@ async function fixture(t, options = {}) {
   const agentConnection = app.app.connect(ndJsonStream(toClient.writable, toAgent.readable));
   const clientConnection = acp.connect(ndJsonStream(toAgent.writable, toClient.readable));
   const run = async fn => {
-    await clientConnection.agent.request(methods.agent.initialize, {protocolVersion: 1, clientCapabilities: {}});
+    await clientConnection.agent.request(methods.agent.initialize, {protocolVersion: 1, clientCapabilities: options.clientCapabilities || {}});
     return await fn(clientConnection.agent);
   };
   t.after(async () => { clientConnection.close(); agentConnection.close(); await app.close(); });
@@ -45,19 +48,24 @@ test('initializes with Pi capabilities and steering metadata', async t => {
     assert.equal(init.protocolVersion, 1);
     assert.equal(init.agentCapabilities.loadSession, true);
     assert.equal(init.agentCapabilities.promptCapabilities.image, true);
+    assert.deepEqual(init.agentCapabilities.sessionCapabilities, {fork: {}, resume: {}, close: {}, title: {}});
     assert.deepEqual(init._meta.steering.priorities, ['later']);
+    assert.equal(init.agentInfo.version, JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version);
   });
 });
 
 test('creates, prompts, steers, configures and closes one Pi session', async t => {
-  const f = await fixture(t);
+  const f = await fixture(t, {clientCapabilities: {session: {compaction: {}}, elicitation: {form: {}}}});
   await f.run(async ctx => {
     const result = await ctx.request(methods.agent.session.new, {cwd: '/tmp', mcpServers: []});
     assert.equal(result.sessionId, 'pi-session');
     assert.deepEqual(result._meta.pi.commands, [{name: 'skill:test', description: 'test'}]);
     await new Promise(resolve => setTimeout(resolve, 10));
     assert.equal(f.app.sessions.get('pi-session').commandsEmitted, true);
+    assert.equal(f.app.sessions.get('pi-session').titleEmitted, true);
     assert.equal(f.created[0].sessionId, null);
+    assert.deepEqual(f.created[0].clientCapabilities.session, {compaction: {}});
+    assert.deepEqual(f.created[0].clientCapabilities.elicitation, {form: {}});
     const session = f.app.sessions.get('pi-session');
     const prompt = await ctx.request(methods.agent.session.prompt, {sessionId: 'pi-session', prompt: [{type: 'text', text: 'hi'}]});
     assert.equal(prompt.stopReason, 'end_turn');
@@ -99,6 +107,17 @@ test('forks a Pi session with a distinct id and announces its commands', async t
     assert.equal(forked.sessionId, 'pi-forked');
     assert.deepEqual(forked._meta.pi.commands, [{name: 'skill:test', description: 'test'}]);
     assert.equal(f.created.at(-1).forkSessionId, 'pi-session');
+  });
+});
+test('renames a Pi session through ACP session/set_title and validates titles', async t => {
+  const f = await fixture(t);
+  await f.run(async ctx => {
+    await ctx.request(methods.agent.session.new, {cwd: '/tmp', mcpServers: []});
+    const renamed = await ctx.request(methods.agent.session.setTitle, {sessionId: 'pi-session', title: '  New title  '});
+    assert.deepEqual(renamed, {title: 'New title'});
+    assert.equal(f.app.sessions.get('pi-session').title, 'New title');
+    await assert.rejects(ctx.request(methods.agent.session.setTitle, {sessionId: 'pi-session', title: '   '}), /non-empty/);
+    await assert.rejects(ctx.request(methods.agent.session.setTitle, {sessionId: 'missing', title: 'x'}), /Unknown Pi session/);
   });
 });
 test('rejects unsupported session setup, unknown ids and duplicate sessions', async t => {

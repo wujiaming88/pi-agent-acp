@@ -136,10 +136,12 @@ export class PiRpcClient extends EventEmitter {
 
   async getState() { return await this.request('get_state'); }
   async getAvailableModels() { return (await this.request('get_available_models'))?.models || []; }
+  async getAvailableThinkingLevels() { return (await this.request('get_available_thinking_levels'))?.levels || []; }
   async getCommands() { return (await this.request('get_commands'))?.commands || []; }
   async getSessionStats() { return await this.request('get_session_stats'); }
   async setModel(provider, modelId) { return await this.request('set_model', {provider, modelId}); }
   async setThinkingLevel(level) { return await this.request('set_thinking_level', {level}); }
+  async setSessionName(name) { return await this.request('set_session_name', {name}); }
   async prompt(message, {images = [], streamingBehavior} = {}) {
     return await this.request('prompt', {message, ...(images.length ? {images} : {}), ...(streamingBehavior ? {streamingBehavior} : {})});
   }

@@ -106,3 +106,19 @@ test('new session arguments may load a Pi session and disable extensions', async
   assert.deepEqual(seen[0], ['pi', ['--mode', 'rpc', '--session', 'abc']]);
   assert.equal(client.env.NO_COLOR, '1');
 });
+
+test('exposes Pi 1.12 thinking-level discovery and session naming commands', async t => {
+  const {child, client} = fixture(t);
+  await client.start();
+  const levels = client.getAvailableThinkingLevels();
+  let request = JSON.parse(child.writes.at(-1));
+  assert.equal(request.type, 'get_available_thinking_levels');
+  child.respond({id: request.id, type: 'response', command: 'get_available_thinking_levels', success: true, data: {levels: ['off', 'max']}});
+  assert.deepEqual(await levels, ['off', 'max']);
+  const rename = client.setSessionName('New name');
+  request = JSON.parse(child.writes.at(-1));
+  assert.equal(request.type, 'set_session_name');
+  assert.equal(request.name, 'New name');
+  child.respond({id: request.id, type: 'response', command: 'set_session_name', success: true});
+  await rename;
+});

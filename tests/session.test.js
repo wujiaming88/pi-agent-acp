@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {EventEmitter} from 'node:events';
-import {PiSession} from '../src/session.js';
+import {PiSession, THINKING_LEVELS} from '../src/session.js';
 
 const tick = () => new Promise(resolve => setImmediate(resolve));
 class FakeRpc extends EventEmitter {
@@ -11,6 +11,8 @@ class FakeRpc extends EventEmitter {
       model: {id: 'm1', name: 'm1', provider: 'local'}};
     this.models = models || [this.state.model, {id: 'm2', name: 'm2', provider: 'local'}];
     this.commands = [{name: 'skill:test', description: 'test skill'}, null, {name: ''}];
+    this.thinkingLevels = ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'];
+    this.thinkingLevelsError = false;
     this.promptResult = promptResult;
     this.prompts = []; this.steers = []; this.aborts = 0; this.sent = []; this.closed = 0;
     this.stats = {tokens: {input: 1, output: 1, cacheRead: 2, cacheWrite: 0, total: 4}, contextUsage: {tokens: 12, contextWindow: 100}};
@@ -18,13 +20,15 @@ class FakeRpc extends EventEmitter {
   async start() { return this; }
   async getState() { return this.state; }
   async getAvailableModels() { return this.models; }
+  async getAvailableThinkingLevels() { if (this.thinkingLevelsError) throw new Error('levels'); return this.thinkingLevels; }
   async getCommands() { return this.commands; }
   async getSessionStats() { return this.stats; }
   async prompt(message, options) { this.prompts.push({message, options}); return this.promptResult; }
   async steer(message, options) { this.steers.push({message, options}); }
   async abort() { this.aborts++; }
-  async setModel(provider, modelId) { this.set = {provider, modelId}; }
-  async setThinkingLevel(level) { this.level = level; }
+  async setModel(provider, modelId) { this.set = {provider, modelId}; const found = this.models.find(model => model.provider === provider && model.id === modelId); if (found) this.state.model = found; }
+  async setThinkingLevel(level) { this.level = level; this.state.thinkingLevel = level; }
+  async setSessionName(name) { this.name = name; this.state.sessionName = name; }
   async send(record) { this.sent.push(record); }
   async close() { this.closed++; this.emit('exit', new Error('closed')); }
 }
@@ -36,11 +40,15 @@ function fixture(t, options = {}) {
     notify: async (method, params) => { updates.push({method, params}); },
     request: async (method, params) => {
       requests.push({method, params});
+      if (method === 'elicitation/create') {
+        const answer = options.elicitationResponse ?? {action: 'decline'};
+        return typeof answer === 'function' ? await answer(params) : answer;
+      }
       return options.permissionResponse || {outcome: {outcome: 'selected', optionId: 'yes'}};
     },
   };
   let args;
-  const session = new PiSession({client, cwd: '/tmp', rpcFactory: value => { args = value.args; return rpc; }, ...options.session});
+  const session = new PiSession({client, cwd: '/tmp', clientCapabilities: options.clientCapabilities, rpcFactory: value => { args = value.args; return rpc; }, ...options.session});
   t.after(() => session.close());
   return {rpc, session, updates, requests, args: () => args};
 }
@@ -169,4 +177,110 @@ test('starts with --session for load, maps errors, rejects busy prompts and clos
   await assert.rejects(f.session.prompt([{type: 'text', text: 'two'}]), {code: 'session_busy'});
   await f.session.close();
   await assert.rejects(prompt, {code: 'session_closed'});
+});
+
+test('uses Pi reported thinking levels, announces and updates the session title, and maps a length stop to max_tokens', async t => {
+  const f = fixture(t, {state: {sessionId: 'pi-s1', sessionFile: '/tmp/s.jsonl', sessionName: 'Pi title', thinkingLevel: 'max',
+    model: {id: 'm1', name: 'm1', provider: 'local'}}});
+  f.rpc.thinkingLevels = ['off', 'low', 'max'];
+  await f.session.start();
+  assert.deepEqual(f.session.configOptions().find(option => option.id === 'thought_level').options.map(option => option.value), ['off', 'low', 'max']);
+  await f.session.emitTitle();
+  assert.ok(f.updates.some(item => item.params.update.sessionUpdate === 'session_info_update' && item.params.update.title === 'Pi title'));
+  assert.equal((await f.session.setTitle('  New name  ')), 'New name');
+  assert.equal(f.rpc.name, 'New name');
+  assert.equal(f.session.state.sessionName, 'New name');
+  await assert.rejects(f.session.setTitle('   '), {code: 'bad_title'});
+  f.rpc.emit('event', {type: 'thinking_level_changed', level: 'low'});
+  await tick();
+  assert.equal(f.session.state.thinkingLevel, 'low');
+  assert.ok(f.updates.some(item => item.params.update.sessionUpdate === 'config_option_update' && item.params.update.configOptions.find(option => option.id === 'thought_level').currentValue === 'low'));
+  f.rpc.thinkingLevels = ['off', 'high'];
+  f.rpc.state.thinkingLevel = 'high';
+  const modelOptions = await f.session.setConfig('model', 'local/m2');
+  assert.deepEqual(modelOptions.find(option => option.id === 'thought_level').options.map(option => option.value), ['off', 'high']);
+  const prompt = f.session.prompt([{type: 'text', text: 'hello'}]);
+  await tick();
+  f.rpc.emit('event', {type: 'message_end', message: {role: 'assistant', stopReason: 'length'}});
+  f.rpc.emit('event', {type: 'agent_settled', aborted: false});
+  assert.equal((await prompt).stopReason, 'max_tokens');
+});
+
+test('falls back to the built-in thinking levels when Pi cannot report them', async t => {
+  const f = fixture(t);
+  f.rpc.thinkingLevelsError = true;
+  await f.session.start();
+  assert.deepEqual(f.session.configOptions().find(option => option.id === 'thought_level').options.map(option => option.value), THINKING_LEVELS);
+  const g = fixture(t, {state: {sessionId: 'pi-s1', sessionFile: '/tmp/s.jsonl', thinkingLevel: 'max', model: {id: 'm1', provider: 'local'}}});
+  g.rpc.thinkingLevelsError = true;
+  await g.session.start();
+  assert.ok(g.session.configOptions().find(option => option.id === 'thought_level').options.some(option => option.value === 'max'));
+});
+
+test('maps Pi compaction lifecycle only when the client advertises compaction', async t => {
+  const f = fixture(t, {clientCapabilities: {session: {compaction: {}}}});
+  await f.session.start();
+  f.rpc.emit('event', {type: 'compaction_start', reason: 'manual'});
+  f.rpc.emit('event', {type: 'compaction_end', reason: 'manual', result: {summary: 'Short summary'}, aborted: false});
+  await tick();
+  const updates = f.updates.map(item => item.params.update).filter(update => update.sessionUpdate === 'compaction_update');
+  assert.deepEqual(updates.map(update => update.status), ['in_progress', 'completed']);
+  assert.deepEqual(updates[1].summary, [{type: 'text', text: 'Short summary'}]);
+  f.rpc.emit('event', {type: 'compaction_start', reason: 'threshold'});
+  f.rpc.emit('event', {type: 'compaction_end', reason: 'threshold', aborted: true});
+  f.rpc.emit('event', {type: 'compaction_start', reason: 'overflow'});
+  f.rpc.emit('event', {type: 'compaction_end', reason: 'overflow', errorMessage: 'context too large'});
+  f.rpc.emit('event', {type: 'compaction_start', reason: 'threshold'});
+  f.rpc.emit('event', {type: 'compaction_end', reason: 'threshold'});
+  await tick();
+  const tail = f.updates.map(item => item.params.update).filter(update => update.sessionUpdate === 'compaction_update').slice(2);
+  assert.deepEqual(tail.map(update => update.status), ['in_progress', 'cancelled', 'in_progress', 'failed', 'in_progress', 'failed']);
+  assert.equal(tail[3].error, 'context too large');
+  assert.match(tail[5].error, /without a result/);
+  const g = fixture(t);
+  await g.session.start();
+  g.rpc.emit('event', {type: 'compaction_start', reason: 'manual'});
+  g.rpc.emit('event', {type: 'compaction_end', reason: 'manual', result: {summary: 'Hidden'}});
+  await tick();
+  assert.equal(g.updates.some(item => item.params.update.sessionUpdate === 'compaction_update'), false);
+});
+
+test('maps extension input/editor through ACP elicitation, notify through notices, and ignores fire-and-forget methods', async t => {
+  const f = fixture(t, {clientCapabilities: {elicitation: {form: {}}, session: {notices: {}}},
+    elicitationResponse: params => ({action: 'accept', content: {value: params.message === 'Edit text' ? 'edited' : 'typed'}})});
+  await f.session.start();
+  f.rpc.emit('event', {type: 'extension_ui_request', id: 'i', method: 'input', title: 'Text', placeholder: 'hint'});
+  await tick();
+  const input = f.requests.find(item => item.method === 'elicitation/create');
+  assert.equal(input.params.mode, 'form');
+  assert.equal(input.params.sessionId, 'pi-s1');
+  assert.equal(input.params.message, 'Text');
+  assert.equal(input.params.requestedSchema.properties.value.description, 'hint');
+  assert.deepEqual(f.rpc.sent.at(-1), {type: 'extension_ui_response', id: 'i', value: 'typed'});
+  f.rpc.emit('event', {type: 'extension_ui_request', id: 'e', method: 'editor', title: 'Edit text', prefill: 'Line 1'});
+  await tick();
+  const editor = f.requests.filter(item => item.method === 'elicitation/create').at(-1);
+  assert.equal(editor.params.requestedSchema.properties.value.default, 'Line 1');
+  assert.deepEqual(f.rpc.sent.at(-1), {type: 'extension_ui_response', id: 'e', value: 'edited'});
+  f.rpc.emit('event', {type: 'extension_ui_request', id: 'n', method: 'notify', message: 'Heads up', notifyType: 'warning'});
+  await tick();
+  assert.ok(f.updates.some(item => item.params.update.sessionUpdate === 'notice' && item.params.update.severity === 'warning' && item.params.update.title === 'Heads up'));
+  const sentBefore = f.rpc.sent.length;
+  for (const method of ['setStatus', 'setWidget', 'set_editor_text']) f.rpc.emit('event', {type: 'extension_ui_request', id: method, method});
+  await tick();
+  assert.equal(f.rpc.sent.length, sentBefore);
+  const g = fixture(t);
+  await g.session.start();
+  g.rpc.emit('event', {type: 'extension_ui_request', id: 'i2', method: 'input', title: 'Text'});
+  await tick();
+  assert.deepEqual(g.rpc.sent.at(-1), {type: 'extension_ui_response', id: 'i2', cancelled: true});
+  assert.equal(g.requests.some(item => item.method === 'elicitation/create'), false);
+  g.rpc.emit('event', {type: 'extension_ui_request', id: 'n2', method: 'notify', message: 'Ignored'});
+  await tick();
+  assert.equal(g.updates.some(item => item.params.update.sessionUpdate === 'notice'), false);
+  const h = fixture(t, {clientCapabilities: {elicitation: {form: {}}}, elicitationResponse: {action: 'decline'}});
+  await h.session.start();
+  h.rpc.emit('event', {type: 'extension_ui_request', id: 'd', method: 'input', title: 'Text'});
+  await tick();
+  assert.deepEqual(h.rpc.sent.at(-1), {type: 'extension_ui_response', id: 'd', cancelled: true});
 });

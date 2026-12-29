@@ -1,6 +1,6 @@
 {
   "name": "@wujiaming88/pi-agent-acp",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "ACP adapter for the Pi coding agent (Pi RPC)",
   "type": "module",
   "bin": {
@@ -24,7 +24,7 @@
     "e2e": "node e2e/real-pi.js"
   },
   "dependencies": {
-    "@agentclientprotocol/sdk": "2.9.1"
+    "@agentclientprotocol/sdk": "2.16.1"
   },
   "devDependencies": {
     "c8": "^10.1.3"

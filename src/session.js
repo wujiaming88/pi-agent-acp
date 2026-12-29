@@ -1,7 +1,9 @@
+import {methods} from '@agentclientprotocol/sdk';
 import {PiRpcClient, PiRpcError} from './pi-rpc.js';
 import {availableCommands, messageIdOf, promptPayload, toolCall, toolUpdate, turnTokenCount, usageUpdate} from './mapping.js';
 
 export const THINKING_LEVELS = ['off', 'minimal', 'low', 'medium', 'high', 'xhigh'];
+const DIALOG_METHODS = new Set(['select', 'confirm', 'input', 'editor']);
 
 function deferred() {
   let resolve, reject;
@@ -19,7 +21,7 @@ function modelValue(model) {
  * adapter only translates ACP prompts/updates and keeps no second transcript.
  */
 export class PiSession {
-  constructor({client, cwd, sessionId = null, forkSessionId = null, bin, spawn, env, requestTimeoutMs = 30000, rpcFactory = null}) {
+  constructor({client, cwd, sessionId = null, forkSessionId = null, bin, spawn, env, requestTimeoutMs = 30000, rpcFactory = null, clientCapabilities = {}}) {
     if (!client) throw new Error('ACP client context is required');
     if (typeof cwd !== 'string' || !cwd.startsWith('/')) throw new PiRpcError('Session cwd must be absolute', {code: 'bad_cwd'});
     this.client = client;
@@ -31,10 +33,14 @@ export class PiSession {
     this.env = env;
     this.requestTimeoutMs = requestTimeoutMs;
     this.rpcFactory = rpcFactory;
+    this.clientCapabilities = clientCapabilities && typeof clientCapabilities === 'object' ? clientCapabilities : {};
     this.rpc = null;
     this.state = null;
     this.models = [];
     this.commands = [];
+    this.thinkingLevels = [...THINKING_LEVELS];
+    this.title = null;
+    this.titleAnnounced = false;
     this.id = sessionId || null;
     this.active = false;
     this.current = null;
@@ -45,6 +51,9 @@ export class PiSession {
     this.turnId = null;
     this.turnStartStats = null;
     this.turnError = null;
+    this.turnStopReason = null;
+    this.compactionSeq = 0;
+    this.activeCompactionId = null;
     this.closed = false;
   }
 
@@ -69,12 +78,41 @@ export class PiSession {
     if (!this.id) throw new PiRpcError('Pi did not return a session id', {code: 'pi_protocol_error'});
     try { this.models = await this.rpc.getAvailableModels(); } catch { this.models = this.state?.model ? [this.state.model] : []; }
     try { this.commands = await this.rpc.getCommands(); } catch { this.commands = []; }
+    await this.#refreshThinkingLevels();
+    if (typeof this.state?.sessionName === 'string' && this.state.sessionName) this.title = this.state.sessionName;
     return this;
   }
 
   async emitCommands() {
     if (this.closed) return;
     await this.#notify({sessionUpdate: 'available_commands_update', availableCommands: availableCommands(this.commands)});
+  }
+
+  async emitTitle() {
+    if (this.closed) return;
+    await this.#announceTitle(this.title);
+  }
+
+  async #announceTitle(title) {
+    if (typeof title !== 'string' || !title) return;
+    if (this.title === title && this.titleAnnounced) return;
+    this.title = title;
+    this.titleAnnounced = true;
+    await this.#notify({sessionUpdate: 'session_info_update', title});
+  }
+
+  async #refreshThinkingLevels() {
+    let levels = null;
+    try {
+      if (typeof this.rpc?.getAvailableThinkingLevels === 'function') {
+        const value = await this.rpc.getAvailableThinkingLevels();
+        if (Array.isArray(value)) levels = value.filter(level => typeof level === 'string' && level);
+      }
+    } catch {}
+    const base = levels && levels.length ? [...new Set(levels)] : [...THINKING_LEVELS];
+    const current = this.state?.thinkingLevel;
+    if (typeof current === 'string' && current && !base.includes(current)) base.push(current);
+    this.thinkingLevels = base;
   }
 
   #notify(update) {
@@ -110,10 +148,24 @@ export class PiSession {
         await this.#notify(toolUpdate(event, this.cwd));
         break;
       case 'session_info_changed':
-        if (typeof event.name === 'string') await this.#notify({sessionUpdate: 'session_info_update', title: event.name});
+        if (typeof event.name === 'string') await this.#announceTitle(event.name);
+        break;
+      case 'thinking_level_changed':
+        if (typeof event.level === 'string' && event.level && this.state?.thinkingLevel !== event.level) {
+          this.state = {...this.state, thinkingLevel: event.level};
+          if (!this.thinkingLevels.includes(event.level)) this.thinkingLevels = [...this.thinkingLevels, event.level];
+          await this.#notify({sessionUpdate: 'config_option_update', configOptions: this.configOptions()});
+        }
+        break;
+      case 'compaction_start':
+        await this.#compactionStart();
+        break;
+      case 'compaction_end':
+        await this.#compactionEnd(event);
         break;
       case 'message_end':
         if (event.message?.role === 'assistant' && event.message.stopReason === 'error') this.turnError = event.message.errorMessage || 'Pi model request failed';
+        if (event.message?.role === 'assistant' && typeof event.message.stopReason === 'string') this.turnStopReason = event.message.stopReason;
         break;
       case 'agent_settled':
         await this.#settle(event.aborted === true);
@@ -132,6 +184,13 @@ export class PiSession {
     try {
       if (method === 'setTitle' && typeof event.title === 'string') {
         await this.#notify({sessionUpdate: 'session_info_update', title: event.title});
+        return;
+      }
+      if (method === 'notify') {
+        if (this.#noticesSupported() && typeof event.message === 'string' && event.message) {
+          const severity = ['info', 'warning', 'error'].includes(event.notifyType) ? event.notifyType : 'info';
+          await this.#notify({sessionUpdate: 'notice', severity, title: event.message, description: ''});
+        }
         return;
       }
       if (method === 'confirm') {
@@ -158,10 +217,60 @@ export class PiSession {
         await this.rpc.send({type: 'extension_ui_response', id, ...(selected ? {value: selected.name} : {cancelled: true})});
         return;
       }
-      // input/editor require ACP elicitation; initially decline instead of
-      // leaving a Pi extension blocked forever.
-      await this.rpc.send({type: 'extension_ui_response', id, cancelled: true});
+      if (method === 'input' || method === 'editor') {
+        const value = await this.#askText(event, method);
+        await this.rpc.send({type: 'extension_ui_response', id, ...(value === undefined ? {cancelled: true} : {value})});
+        return;
+      }
+      // Only dialog methods expect a response. Fire-and-forget extension UI
+      // (setStatus, setWidget, set_editor_text, ...) has no ACP equivalent and
+      // must not be answered.
+      if (DIALOG_METHODS.has(method)) await this.rpc.send({type: 'extension_ui_response', id, cancelled: true});
     } catch { try { await this.rpc.send({type: 'extension_ui_response', id, cancelled: true}); } catch {} }
+  }
+
+  #elicitationSupported() { return !!this.clientCapabilities?.elicitation?.form; }
+  #compactionSupported() { return !!this.clientCapabilities?.session?.compaction; }
+  #noticesSupported() { return !!this.clientCapabilities?.session?.notices; }
+
+  async #askText(event, method) {
+    if (!this.#elicitationSupported()) return undefined;
+    const title = typeof event.title === 'string' && event.title.trim() ? event.title.trim() : method === 'editor' ? 'Edit text' : 'Input';
+    const property = {type: 'string', title};
+    if (method === 'input' && typeof event.placeholder === 'string' && event.placeholder) property.description = event.placeholder;
+    if (method === 'editor' && typeof event.prefill === 'string' && event.prefill) property.default = event.prefill;
+    let response;
+    try {
+      response = await this.client.request(methods.client.elicitation.create, {
+        sessionId: this.id,
+        mode: 'form',
+        message: title,
+        requestedSchema: {type: 'object', properties: {value: property}, required: ['value']},
+      });
+    } catch { return undefined; }
+    if (response?.action !== 'accept') return undefined;
+    return typeof response.content?.value === 'string' ? response.content.value : '';
+  }
+
+  async #compactionStart() {
+    if (!this.#compactionSupported()) return;
+    this.activeCompactionId = `pi-compaction-${++this.compactionSeq}`;
+    await this.#notify({sessionUpdate: 'compaction_update', compactionId: this.activeCompactionId, status: 'in_progress'});
+  }
+
+  async #compactionEnd(event) {
+    if (!this.#compactionSupported()) return;
+    const compactionId = this.activeCompactionId || `pi-compaction-${++this.compactionSeq}`;
+    this.activeCompactionId = null;
+    const update = {sessionUpdate: 'compaction_update', compactionId};
+    if (event?.aborted === true) update.status = 'cancelled';
+    else if (event?.errorMessage) { update.status = 'failed'; update.error = String(event.errorMessage); }
+    else if (!event?.result) { update.status = 'failed'; update.error = 'Pi compaction ended without a result'; }
+    else {
+      update.status = 'completed';
+      if (typeof event.result.summary === 'string' && event.result.summary) update.summary = [{type: 'text', text: event.result.summary}];
+    }
+    await this.#notify(update);
   }
 
   async #settle(aborted) {
@@ -187,7 +296,10 @@ export class PiSession {
       return;
     }
     this.turnError = null;
-    current?.resolve({stopReason: aborted ? 'cancelled' : 'end_turn', ...(meta ? {_meta: meta} : {})});
+    const stopReason = aborted || this.turnStopReason === 'aborted' ? 'cancelled'
+      : this.turnStopReason === 'length' ? 'max_tokens' : 'end_turn';
+    this.turnStopReason = null;
+    current?.resolve({stopReason, ...(meta ? {_meta: meta} : {})});
   }
 
   #exit(error) {
@@ -207,13 +319,14 @@ export class PiSession {
     this.turnId = `pi-turn-${this.turnSeq}`;
     this.messageSeq = 0;
     this.messageId = null;
+    this.turnStopReason = null;
     const current = deferred();
     this.current = current;
     try {
       try { this.turnStartStats = await this.rpc.getSessionStats(); } catch { this.turnStartStats = null; }
       const result = await this.rpc.prompt(payload.message || '[Image]', {images: payload.images});
       if (result?.disposition === 'handled') {
-        this.active = false; this.current = null; this.turnId = null; this.turnStartStats = null; this.turnError = null;
+        this.active = false; this.current = null; this.turnId = null; this.turnStartStats = null; this.turnError = null; this.turnStopReason = null;
         return {stopReason: 'end_turn'};
       }
       return await current.promise;
@@ -243,7 +356,7 @@ export class PiSession {
         options: models.map(item => ({value: modelValue(item), name: item.name || item.id || modelValue(item)}))},
       {id: 'thought_level', name: 'Thinking', category: 'thought_level', type: 'select',
         currentValue: this.state?.thinkingLevel || 'medium',
-        options: THINKING_LEVELS.map(level => ({value: level, name: level}))},
+        options: this.thinkingLevels.map(level => ({value: level, name: level}))},
     ];
   }
 
@@ -253,15 +366,28 @@ export class PiSession {
       if (!found) throw new PiRpcError(`Unknown Pi model: ${value}`, {code: 'bad_config'});
       await this.rpc.setModel(found.provider, found.id);
       this.state.model = found;
+      try { const state = await this.rpc.getState(); if (state) this.state = {...this.state, ...state, model: state.model || found}; } catch {}
+      await this.#refreshThinkingLevels();
     } else if (configId === 'thought_level') {
       const level = String(value);
-      if (!THINKING_LEVELS.includes(level)) throw new PiRpcError(`Unknown Pi thinking level: ${level}`, {code: 'bad_config'});
+      if (!this.thinkingLevels.includes(level)) throw new PiRpcError(`Unknown Pi thinking level: ${level}`, {code: 'bad_config'});
       await this.rpc.setThinkingLevel(level);
       this.state.thinkingLevel = level;
     } else throw new PiRpcError(`Unknown config option: ${configId}`, {code: 'bad_config'});
     const options = this.configOptions();
     await this.#notify({sessionUpdate: 'config_option_update', configOptions: options});
     return options;
+  }
+
+  async setTitle(title) {
+    if (this.closed) throw new PiRpcError('Session is closed', {code: 'session_closed'});
+    if (typeof title !== 'string' || !title.trim()) throw new PiRpcError('Title must be a non-empty string', {code: 'bad_title'});
+    if (typeof this.rpc?.setSessionName !== 'function') throw new PiRpcError('Pi does not support session titles', {code: 'title_unsupported'});
+    const normalized = title.trim();
+    await this.rpc.setSessionName(normalized);
+    this.state = {...this.state, sessionName: normalized};
+    await this.#announceTitle(normalized);
+    return normalized;
   }
 
   async close() {

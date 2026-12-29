@@ -28,9 +28,16 @@ const output = new WritableStream({
   },
 });
 const updates = [];
+const elicitations = [];
 const acp = client()
   .onNotification(methods.client.session.update, ({params}) => updates.push(params.update))
-  .onRequest(methods.client.session.requestPermission, async () => ({outcome: {outcome: 'selected', optionId: 'allow'}}));
+  .onRequest(methods.client.session.requestPermission, async () => ({outcome: {outcome: 'selected', optionId: 'allow'}}))
+  .onRequest(methods.client.elicitation.create, async ({params}) => {
+    elicitations.push(params);
+    if (String(params.message).includes('input')) return {action: 'accept', content: {value: 'typed'}};
+    if (String(params.message).includes('editor')) return {action: 'accept', content: {value: 'edited'}};
+    return {action: 'decline'};
+  });
 const connection = acp.connect(ndJsonStream(output, input));
 const ctx = connection.agent;
 const timeout = (promise, ms, label) => new Promise((resolve, reject) => {
@@ -41,8 +48,10 @@ const textOf = () => updates.filter(update => update.sessionUpdate === 'agent_me
 const resetUpdates = () => { updates.length = 0; };
 let sessionId;
 try {
-  const init = await timeout(ctx.request(methods.agent.initialize, {protocolVersion: 1, clientCapabilities: {}}), 10000, 'initialize');
+  const init = await timeout(ctx.request(methods.agent.initialize, {protocolVersion: 1,
+    clientCapabilities: {session: {compaction: {}, notices: {}}, elicitation: {form: {}}}}), 10000, 'initialize');
   assert(init.protocolVersion === 1, 'initialize protocol version');
+  assert(init.agentCapabilities?.sessionCapabilities?.title, 'session title capability');
   const created = await timeout(ctx.request(methods.agent.session.new, {cwd, mcpServers: []}), 30000, 'session/new');
   sessionId = created.sessionId;
   assert(sessionId, 'session id');
@@ -51,6 +60,35 @@ try {
   const responseCommands = created._meta?.pi?.commands;
   assert((Array.isArray(responseCommands) && responseCommands.length > 0) || (commandUpdate && Array.isArray(commandUpdate.availableCommands) && commandUpdate.availableCommands.length > 0), 'Pi commands were not announced after session/new');
   console.log('SESSION', sessionId, 'COMMANDS', (responseCommands || commandUpdate.availableCommands).length);
+
+  const thought = created.configOptions?.find(option => option.id === 'thought_level');
+  assert(thought && Array.isArray(thought.options) && thought.options.length > 0, 'thinking levels were not reported');
+  assert(thought.options.some(option => option.value === thought.currentValue), 'current thinking level is not in its options');
+  console.log('THINKING_LEVELS', thought.options.map(option => option.value).join(','), 'CURRENT', thought.currentValue);
+  const otherLevel = thought.options.find(option => option.value !== thought.currentValue);
+  if (otherLevel) {
+    const changed = await timeout(ctx.request(methods.agent.session.setConfigOption, {sessionId, configId: 'thought_level', value: otherLevel.value}), 30000, 'set thinking level');
+    assert(changed.configOptions.find(option => option.id === 'thought_level').currentValue === otherLevel.value, 'thinking level did not change');
+    console.log('THINKING_CHANGE_OK', otherLevel.value);
+  }
+
+  resetUpdates();
+  const renamed = await timeout(ctx.request(methods.agent.session.setTitle, {sessionId, title: 'PI E2E title'}), 30000, 'session title');
+  assert(renamed.title === 'PI E2E title', `title response ${JSON.stringify(renamed)}`);
+  await new Promise(resolve => setTimeout(resolve, 100));
+  assert(updates.some(update => update.sessionUpdate === 'session_info_update' && update.title === 'PI E2E title'), 'session title update');
+  console.log('TITLE_OK');
+
+  resetUpdates(); elicitations.length = 0;
+  const uiPrompt = await timeout(ctx.request(methods.agent.session.prompt, {sessionId, prompt: [{type: 'text', text: '/pi-acp-e2e'}]}), 30000, 'extension UI prompt');
+  assert(uiPrompt.stopReason === 'end_turn', `extension UI stopReason ${uiPrompt.stopReason}`);
+  const uiDeadline = Date.now() + 20000;
+  while (!updates.some(update => update.sessionUpdate === 'notice' && String(update.title || '').includes('PI_E2E_UI:typed:edited')) && Date.now() < uiDeadline) {
+    await new Promise(resolve => setTimeout(resolve, 100));
+  }
+  assert(updates.some(update => update.sessionUpdate === 'notice' && String(update.title || '').includes('PI_E2E_UI:typed:edited')), 'extension UI notice');
+  assert(elicitations.length >= 2, `extension UI elicitations ${elicitations.length}`);
+  console.log('EXTENSION_UI_OK', elicitations.length);
 
   resetUpdates();
   const first = await timeout(ctx.request(methods.agent.session.prompt, {sessionId, prompt: [{type: 'text', text: 'Reply with exactly PI_E2E_OK and no other text.'}]}), 180000, 'text prompt');
@@ -78,6 +116,20 @@ try {
   assert(third.stopReason === 'end_turn', `steer stopReason ${third.stopReason}`);
   assert(textOf().includes('PI_STEER_OK'), `steer response: ${textOf()}`);
   console.log('STEER_OK', textOf().slice(0, 200));
+
+  resetUpdates();
+  await timeout(ctx.request(methods.agent.session.prompt, {sessionId, prompt: [{type: 'text', text: '/pi-acp-compact'}]}), 60000, 'compact prompt');
+  const compactDeadline = Date.now() + 120000;
+  while (!updates.some(update => update.sessionUpdate === 'compaction_update' && update.status === 'completed')
+    && !updates.some(update => update.sessionUpdate === 'notice' && String(update.title || '').startsWith('PI_E2E_COMPACT_FAILED:'))
+    && Date.now() < compactDeadline) {
+    await new Promise(resolve => setTimeout(resolve, 100));
+  }
+  const compactFailure = updates.find(update => update.sessionUpdate === 'notice' && String(update.title || '').startsWith('PI_E2E_COMPACT_FAILED:'));
+  assert(!compactFailure, compactFailure?.title || 'compaction failed');
+  assert(updates.some(update => update.sessionUpdate === 'compaction_update' && update.status === 'completed'), 'compaction update');
+  assert(updates.some(update => update.sessionUpdate === 'notice' && update.title === 'PI_E2E_COMPACT_OK'), 'compaction completion notice');
+  console.log('COMPACTION_OK');
 
   resetUpdates();
   const forked = await timeout(ctx.request('session/fork', {sessionId, cwd, mcpServers: []}), 60000, 'session/fork');
