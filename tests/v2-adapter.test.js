@@ -39,6 +39,7 @@ class FakeV2Session {
     this.stateEmitted = true;
     await this.client.notify('session/update', {sessionId: this.id, update: {sessionUpdate: 'state_update', state: this.active ? 'running' : 'idle'}});
   }
+  async emitPlanState() { this.planStateEmitted = (this.planStateEmitted || 0) + 1; }
 }
 
 async function fixture(t, options = {}) {
@@ -145,6 +146,7 @@ test('advertises and performs ACP v2 fork with the unstable entrypoint', async t
     const forked = await ctx.request(methodsV2Unstable.agent.session.fork, {sessionId: created.sessionId, cwd: '/tmp', mcpServers: []});
     assert.match(forked.sessionId, /^pi-v2-forked-\d+$/);
     assert.equal(f.created.at(-1).forkSessionId, created.sessionId);
+    assert.equal(f.pi.v2Sessions.get(forked.sessionId).planStateEmitted, 1, 'a fork publishes its inherited current plan state');
     assert.equal(forked.configOptions[0].configId, 'model');
     assert.deepEqual(forked.availableCommands, [{name: 'skill:test', description: 'test', type: 'command'}]);
     await assert.rejects(ctx.request(methodsV2Unstable.agent.session.fork, {sessionId: created.sessionId, cwd: '/tmp', mcpServers: [], cursorId: 'cursor-1'}), /fork cursor/i);
@@ -194,6 +196,7 @@ test('lists Pi sessions with cwd filtering and rejects replay or invalid cursors
     const resumed = await ctx.request(methodsV2.agent.session.resume, {sessionId: 'existing', cwd: '/tmp', mcpServers: []});
     assert.equal(resumed.configOptions[0].configId, 'model');
     assert.ok(f.updates.some(item => item.update?.sessionUpdate === 'state_update' && item.update.state === 'idle'));
+    assert.equal(f.pi.v2Sessions.get('existing').planStateEmitted, 1, 'resume publishes the current plan state');
     await assert.rejects(ctx.request(methodsV2.agent.session.resume, {sessionId: 'existing', cwd: '/tmp', mcpServers: [], replayFrom: {type: 'start'}}), /replay/i);
   });
 });

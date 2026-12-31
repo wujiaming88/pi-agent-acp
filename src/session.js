@@ -2,6 +2,7 @@ import {methods} from '@agentclientprotocol/sdk';
 import {PiRpcClient, PiRpcError} from './pi-rpc.js';
 import {availableCommands, messageIdOf, promptPayload, toolCall, toolContent, toolUpdate, turnTokenCount, usageUpdate} from './mapping.js';
 import {toV2Update} from './v2-mapping.js';
+import {planOperationForEntry, planOperationForToolResult, planOperationsFromEntries} from './plan-state.js';
 
 export const THINKING_LEVELS = ['off', 'minimal', 'low', 'medium', 'high', 'xhigh'];
 const DIALOG_METHODS = new Set(['select', 'confirm', 'input', 'editor']);
@@ -62,6 +63,7 @@ export class PiSession {
     this.clientRequests = new Set();
     this.pendingUserActions = 0;
     this.toolPartialText = new Map();
+    this.shownPlans = new Set();
     this.closed = false;
   }
 
@@ -139,6 +141,25 @@ export class PiSession {
     return this.emitChain;
   }
 
+  async #emitPlanOperation(operation) {
+    if (this.protocol !== 'v2' || !operation || !this.id || this.closed) return;
+    const planId = operation.sessionUpdate === 'plan_removed' ? operation.planId : operation.plan?.planId;
+    if (!planId) return;
+    if (operation.sessionUpdate === 'plan_removed') {
+      if (!this.shownPlans.has(planId)) return;
+      this.shownPlans.delete(planId);
+    } else this.shownPlans.add(planId);
+    await this.#notify(operation);
+  }
+
+  /** Re-publish the current plan state from Pi's session entries after resume/fork. */
+  async emitPlanState() {
+    if (this.protocol !== 'v2' || !this.id || this.closed || typeof this.rpc?.getEntries !== 'function') return;
+    let entries;
+    try { entries = await this.rpc.getEntries(); } catch { return; }
+    for (const operation of planOperationsFromEntries(entries)) await this.#emitPlanOperation(operation);
+  }
+
   async #event(event) {
     switch (event?.type) {
       case 'message_start':
@@ -167,6 +188,10 @@ export class PiSession {
       case 'tool_execution_end':
         this.toolPartialText.delete(String(event.toolCallId));
         await this.#notify(toolUpdate(event, this.cwd));
+        await this.#emitPlanOperation(planOperationForToolResult(event));
+        break;
+      case 'entry_appended':
+        await this.#emitPlanOperation(planOperationForEntry(event.entry));
         break;
       case 'session_info_changed':
         if (typeof event.name === 'string') await this.#announceTitle(event.name);
