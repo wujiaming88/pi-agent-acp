@@ -17,6 +17,7 @@ class FakeRpc extends EventEmitter {
     this.promptError = null;
     this.prompts = []; this.steers = []; this.aborts = 0; this.sent = []; this.closed = 0;
     this.stats = {tokens: {input: 1, output: 1, cacheRead: 2, cacheWrite: 0, total: 4}, contextUsage: {tokens: 12, contextWindow: 100}};
+    this.entries = [];
   }
   async start() { return this; }
   async getState() { return this.state; }
@@ -24,6 +25,7 @@ class FakeRpc extends EventEmitter {
   async getAvailableThinkingLevels() { if (this.thinkingLevelsError) throw new Error('levels'); return this.thinkingLevels; }
   async getCommands() { return this.commands; }
   async getSessionStats() { return this.stats; }
+  async getEntries() { return this.entries; }
   async prompt(message, options) { this.prompts.push({message, options}); if (this.promptError) throw this.promptError; return this.promptResult; }
   async steer(message, options) { this.steers.push({message, options}); }
   async abort() { this.aborts++; }
@@ -457,4 +459,52 @@ test('accepts embedded text resources in prompts', async t => {
   assert.match(f.rpc.prompts[0].message, /\[Embedded resource: file:\/\/\/tmp\/note\.txt\]\nembedded body/);
   f.rpc.emit('event', {type: 'agent_settled', aborted: false});
   assert.equal((await prompt).stopReason, 'end_turn');
+});
+
+test('v2 maps Pi plan-mode custom entries to plan_update and plan_removed, and v1 ignores them', async t => {
+  const f = fixture(t, {session: {protocol: 'v2'}});
+  await f.session.start();
+  f.rpc.emit('event', {type: 'entry_appended', entry: {type: 'custom', customType: 'plan-mode', data: {enabled: true, executing: true,
+    todos: [{step: 1, text: 'Inspect', completed: false}, {step: 2, text: 'Edit', completed: true}]}}});
+  await tick();
+  assert.deepEqual(f.updates.at(-1).params.update, {sessionUpdate: 'plan_update', plan: {type: 'items', planId: 'pi-plan-mode', entries: [
+    {content: 'Inspect', priority: 'medium', status: 'pending'}, {content: 'Edit', priority: 'medium', status: 'completed'}]}});
+  f.rpc.emit('event', {type: 'entry_appended', entry: {type: 'custom', customType: 'plan-mode', data: {todos: []}}});
+  await tick();
+  assert.deepEqual(f.updates.at(-1).params.update, {sessionUpdate: 'plan_removed', planId: 'pi-plan-mode'});
+  f.rpc.emit('event', {type: 'entry_appended', entry: {type: 'custom', customType: 'plan-mode', data: {todos: []}}});
+  await tick();
+  assert.equal(f.updates.filter(item => item.params.update.sessionUpdate === 'plan_removed').length, 1, 'unknown removals are not repeated');
+
+  const v1 = fixture(t);
+  await v1.session.start();
+  v1.rpc.emit('event', {type: 'entry_appended', entry: {type: 'custom', customType: 'plan-mode', data: {todos: [{text: 'Plan', completed: false}]}}});
+  await tick();
+  assert.equal(v1.updates.some(item => /^plan/.test(item.params.update.sessionUpdate)), false, 'v1 keeps its own plan semantics');
+});
+
+test('v2 maps todo tool results and restores current plans from Pi session entries', async t => {
+  const f = fixture(t, {session: {protocol: 'v2'}});
+  await f.session.start();
+  f.rpc.emit('event', {type: 'tool_execution_end', toolCallId: 't1', toolName: 'todo', isError: false,
+    result: {details: {todos: [{id: 1, text: 'First', done: false}, {id: 2, text: 'Second', done: true}]}}});
+  await tick();
+  assert.deepEqual(f.updates.at(-1).params.update, {sessionUpdate: 'plan_update', plan: {type: 'items', planId: 'pi-todo', entries: [
+    {content: 'First', priority: 'medium', status: 'pending'}, {content: 'Second', priority: 'medium', status: 'completed'}]}});
+  f.rpc.emit('event', {type: 'tool_execution_end', toolCallId: 't2', toolName: 'todo', isError: false, result: {details: {todos: []}}});
+  await tick();
+  assert.deepEqual(f.updates.at(-1).params.update, {sessionUpdate: 'plan_removed', planId: 'pi-todo'});
+
+  const restored = fixture(t, {session: {protocol: 'v2'}});
+  restored.rpc.entries = [
+    {type: 'custom', customType: 'plan-mode', data: {todos: [{text: 'Mode step', completed: false}]}},
+    {type: 'message', message: {role: 'toolResult', toolName: 'todo', details: {todos: [{text: 'Todo step', done: true}]}}},
+  ];
+  await restored.session.start();
+  await restored.session.emitPlanState();
+  const updates = restored.updates.map(item => item.params.update);
+  assert.ok(updates.some(update => update.sessionUpdate === 'plan_update' && update.plan.planId === 'pi-plan-mode' && update.plan.entries[0].content === 'Mode step'));
+  assert.ok(updates.some(update => update.sessionUpdate === 'plan_update' && update.plan.planId === 'pi-todo' && update.plan.entries[0].status === 'completed'));
+  restored.rpc.getEntries = async () => { throw new Error('unavailable'); };
+  await restored.session.emitPlanState();
 });

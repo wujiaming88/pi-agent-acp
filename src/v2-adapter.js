@@ -135,6 +135,7 @@ export function createPiV2Agent({bin, spawn, env = process.env, requestTimeoutMs
         else await applyInitialConfig(session, validateInitialConfigOptions(params.configOptions));
         await session.emitTitle?.();
         await session.emitV2State?.();
+        await session.emitPlanState?.();
         return {
           configOptions: configOptionsV2(session.configOptions()),
           availableCommands: availableCommandsV2(session.commands),
@@ -150,6 +151,7 @@ export function createPiV2Agent({bin, spawn, env = process.env, requestTimeoutMs
         }
         const session = await openSession(params, client, null, params.sessionId);
         if (session.id === params.sessionId) throw new RequestError(-32603, 'Pi fork must create a distinct session', {code: 'fork_invalid_response'});
+        await session.emitPlanState?.();
         return {sessionId: session.id, configOptions: configOptionsV2(session.configOptions()), availableCommands: availableCommandsV2(session.commands)};
       } catch (error) { throw requestError(error); }
     })

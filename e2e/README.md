@@ -50,6 +50,8 @@ The compaction step needs the short E2E conversation to be compactable, so the t
 10. `session/delete` followed by `session/list` confirming the session is gone
 11. clean adapter shutdown
 
+ACP v2 Plan Operations from Pi plan-mode/todo extension state are covered by offline unit tests; this real-Pi E2E does not install or exercise a plan extension.
+
 ```bash
 tmp=$(mktemp -d)
 cp -R ~/.pi/agent/. "$tmp/"

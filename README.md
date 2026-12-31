@@ -31,6 +31,7 @@ This is an independent adapter, not a wrapper around `pi-acp`. It uses `@agentcl
 - `systemPrompt` append/override maps to Pi's `--append-system-prompt` / `--system-prompt`; only text content blocks are accepted
 - Prompt `embeddedContext` text resources are forwarded as embedded resource text; binary resources are rejected
 - ACP v2 message, thought, tool-call, config, title, usage, compaction, notice, and `tool_call_content_chunk` updates
+- ACP v2 Plan Operations from structured Pi extension state: `plan-mode` custom entries and `todo` tool result snapshots map to `plan_update` / `plan_removed` items plans; `session/resume` and `session/fork` re-publish current plan state from Pi's `get_entries`
 - ACP v2 permission requests (`title` + `subject.tool_call`) and form elicitation
 - Prompt `idempotencyKey` handling for the active session
 - `session/resume` without replay returns the current `state_update` before the response
@@ -67,6 +68,7 @@ It is an ACP stdio server. Point an ACP client at the `pi-agent-acp` executable;
 - ACP v2 is in Preview and its wire protocol can change. `session/load` is v1-only; v2 `session/fork` comes from the v2 unstable entrypoint. In v2, `session/resume` with `replayFrom` is rejected with `-32602` rather than silently ignoring replay; `session/list` reads Pi's session files and returns matching sessions without pagination; `session/delete` removes Pi's session file. Pi v2 still does not advertise MCP, `additionalDirectories`, `session/status`, providers/quota/auth, native subagents, per-tool/terminal cancellation, or rewind/archive. Resume without replay synchronizes current state only, and prompt idempotency keys are retained for the active session.
 - Embedded binary resources are rejected; images and path/resource links are supported.
 - Pi extension `input`/`editor` require a client that advertises ACP form elicitation; otherwise they are declined. `notify` requires the client's `session.notices` capability. Fire-and-forget methods without an ACP equivalent (`setStatus`, `setWidget`, `set_editor_text`) are ignored. Compaction updates require `session.compaction`.
+- Pi core has no built-in plan/todo store. ACP v2 Plan Operations are emitted only when a Pi extension reports structured state: the official plan-mode extension's `plan-mode` custom entries (todos with `completed`) or the official todo extension's `todo` tool result details (todos with `done`). Arbitrary plan prose and other tools are not parsed, and the adapter does not inject its own plan tool; with `PI_ACP_NO_EXTENSIONS=1` no plan events are available.
 
 ## Test
 

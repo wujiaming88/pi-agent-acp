@@ -138,6 +138,7 @@ export class PiRpcClient extends EventEmitter {
   async getAvailableModels() { return (await this.request('get_available_models'))?.models || []; }
   async getAvailableThinkingLevels() { return (await this.request('get_available_thinking_levels'))?.levels || []; }
   async getCommands() { return (await this.request('get_commands'))?.commands || []; }
+  async getEntries() { const data = await this.request('get_entries'); return Array.isArray(data?.entries) ? data.entries : []; }
   async getSessionStats() { return await this.request('get_session_stats'); }
   async setModel(provider, modelId) { return await this.request('set_model', {provider, modelId}); }
   async setThinkingLevel(level) { return await this.request('set_thinking_level', {level}); }

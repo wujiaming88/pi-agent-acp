@@ -122,3 +122,13 @@ test('exposes Pi 1.12 thinking-level discovery and session naming commands', asy
   child.respond({id: request.id, type: 'response', command: 'set_session_name', success: true});
   await rename;
 });
+
+test('reads Pi session entries for plan restoration', async t => {
+  const {child, client} = fixture(t);
+  await client.start();
+  const pending = client.getEntries();
+  const request = JSON.parse(child.writes.at(-1));
+  assert.equal(request.type, 'get_entries');
+  child.respond({id: request.id, type: 'response', command: 'get_entries', success: true, data: {entries: [{type: 'custom', customType: 'plan-mode'}], leafId: 'l'}});
+  assert.deepEqual(await pending, [{type: 'custom', customType: 'plan-mode'}]);
+});
